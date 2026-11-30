@@ -552,6 +552,153 @@ public sealed class SteamLoaderSettingsStartupModeTests
     }
 
     [Fact]
+    public void SetStartupMode_Manual_RemovesTheSignInTaskAndTheRunValue()
+    {
+        var root = CreateTempRoot();
+        var registryRoot = CreateRegistryRoot();
+
+        try
+        {
+            var task = new FakeConsoleStartTask();
+            var service = CreateService(Path.Combine(root, "settings.json"), registryRoot, consoleStartTask: task);
+            var autostartService = CreateAutostartService(registryRoot);
+
+            service.SetStartupMode("console");
+            var fromConsole = service.SetStartupMode("manual");
+
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, fromConsole.StartupMode);
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, service.GetSnapshot().StartupMode);
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, service.GetStartupMode());
+            Assert.False(task.IsRegistered());
+            Assert.False(autostartService.IsEnabled(ExecutablePath, SteamLoaderRuntime.AutostartArguments));
+            Assert.Equal(ExplorerShellCommand, CreateShellService(registryRoot).GetShellCommand());
+            Assert.False(fromConsole.HideWindowsShellInConsoleMode);
+
+            service.SetStartupMode("tray");
+            Assert.True(autostartService.IsEnabled(ExecutablePath, SteamLoaderRuntime.AutostartArguments));
+
+            var fromTray = service.SetStartupMode("manual");
+
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, fromTray.StartupMode);
+            Assert.False(autostartService.IsEnabled(ExecutablePath, SteamLoaderRuntime.AutostartArguments));
+            Assert.False(task.IsRegistered());
+
+            service.SetStartupMode("console");
+            Assert.True(task.IsRegistered());
+            Assert.Equal(SteamLoaderRuntime.StartupModeConsole, service.GetSnapshot().StartupMode);
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+            DeleteRegistryRoot(registryRoot);
+        }
+    }
+
+    [Fact]
+    public void SetStartupMode_Manual_WhenTheSignInTaskCannotBeRemoved_KeepsThePreviousMode()
+    {
+        var root = CreateTempRoot();
+        var registryRoot = CreateRegistryRoot();
+
+        try
+        {
+            var task = new FakeConsoleStartTask { FailRemoval = true };
+            var service = CreateService(Path.Combine(root, "settings.json"), registryRoot, consoleStartTask: task);
+            service.SetStartupMode("console");
+
+            // Unlike eTray, Manual must not leave a task that still starts TFS.
+            Assert.Throws<InvalidOperationException>(() => service.SetStartupMode("manual"));
+
+            Assert.Equal(SteamLoaderRuntime.StartupModeConsole, service.GetSnapshot().StartupMode);
+            Assert.True(task.IsRegistered());
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+            DeleteRegistryRoot(registryRoot);
+        }
+    }
+
+    [Fact]
+    public void EnsureDefaultConsoleModeEnabled_KeepsManualWithoutAddingAutostart()
+    {
+        var root = CreateTempRoot();
+        var registryRoot = CreateRegistryRoot();
+
+        try
+        {
+            var settingsPath = Path.Combine(root, "settings.json");
+            File.WriteAllText(
+                settingsPath,
+                """
+                {
+                  "startupMode": "manual",
+                  "consoleModeDefaultApplied": true,
+                  "runOnWindowsSignInUserConfigured": true
+                }
+                """);
+            var task = new FakeConsoleStartTask();
+            var service = CreateService(settingsPath, registryRoot, consoleStartTask: task);
+
+            var snapshot = service.EnsureDefaultConsoleModeEnabled();
+
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, snapshot.StartupMode);
+            Assert.False(task.IsRegistered());
+            Assert.Equal(0, task.RegisterCalls);
+            Assert.False(CreateAutostartService(registryRoot).IsEnabled(ExecutablePath, SteamLoaderRuntime.AutostartArguments));
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+            DeleteRegistryRoot(registryRoot);
+        }
+    }
+
+    [Fact]
+    public void EnsureDefaultConsoleModeEnabled_RemovesALeftoverShellValueAndKeepsManual()
+    {
+        var root = CreateTempRoot();
+        var registryRoot = CreateRegistryRoot();
+
+        try
+        {
+            SeedShellCommand(registryRoot, @"""D:\Old\ToolsForSteam.exe"" --tray --shell-bootstrap --startup-sync");
+            var settingsPath = Path.Combine(root, "settings.json");
+            File.WriteAllText(
+                settingsPath,
+                """
+                {
+                  "startupMode": "manual",
+                  "consoleModeDefaultApplied": true,
+                  "runOnWindowsSignInUserConfigured": true
+                }
+                """);
+            var task = new FakeConsoleStartTask();
+            var service = CreateService(settingsPath, registryRoot, consoleStartTask: task);
+
+            var snapshot = service.EnsureDefaultConsoleModeEnabled();
+
+            Assert.Equal(SteamLoaderRuntime.StartupModeManual, snapshot.StartupMode);
+            Assert.Equal(ExplorerShellCommand, CreateShellService(registryRoot).GetShellCommand());
+            Assert.False(CreateAutostartService(registryRoot).IsEnabled(ExecutablePath, SteamLoaderRuntime.AutostartArguments));
+            Assert.False(task.IsRegistered());
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+            DeleteRegistryRoot(registryRoot);
+        }
+    }
+
+    [Fact]
+    public void IsSupportedStartupMode_AcceptsManual()
+    {
+        Assert.True(SteamLoaderSettingsService.IsSupportedStartupMode("manual"));
+        Assert.True(SteamLoaderSettingsService.IsSupportedStartupMode(" Manual "));
+        Assert.False(SteamLoaderSettingsService.IsSupportedStartupMode("shell"));
+    }
+
+    [Fact]
     public void SetStartupMode_FromTrayToConsole_KeepsHidingTheTaskbarOffByDefault()
     {
         var root = CreateTempRoot();

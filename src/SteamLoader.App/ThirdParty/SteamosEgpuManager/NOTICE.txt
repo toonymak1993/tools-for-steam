@@ -1,0 +1,12 @@
+eGPU tool (USB4 / Thunderbolt / OcuLink)
+
+The idea and feature set of the TFS eGPU tool (status of the external GPU,
+switching to and from the eGPU, safe disconnect, setup check) were inspired by
+eGPU Manager for SteamOS:
+https://github.com/avishai0258/steamos-egpu-manager
+
+Copyright (c) 2026 eGPU Manager contributors
+Licensed under the MIT License.
+
+TFS implements the feature for Windows from scratch; no source code was copied.
+The full upstream license is included in LICENSE.txt next to this notice.

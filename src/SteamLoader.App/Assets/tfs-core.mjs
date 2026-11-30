@@ -63,6 +63,140 @@ export function getWebpackRequire(target = globalThis) {
   return captured;
 }
 
+// ---------------------------------------------------------------------------
+// Vite module registry (Steam beta since 2026-11: ES module chunks, no webpack)
+// ---------------------------------------------------------------------------
+//
+// Steam's Vite build has no global module registry. Every chunk is an ES
+// module, and import() of the same URL returns the very instance Steam already
+// evaluated, so the core imports the chunks Steam has loaded and treats each
+// module namespace like a webpack exports object. CommonJS libraries (React,
+// ReactDOM...) sit behind Rolldown's __commonJS wrappers, exported as
+// functions; calling one returns the library's (memoized) exports.
+
+let viteModules = null;
+let viteLoading = null;
+let viteLoadedAt = 0;
+
+// Rolldown's __commonJS: ()=>(t||(e((t={exports:{}}).exports,t,t.exports),e=null),t.exports)
+const COMMONJS_WRAPPER = /^\(\)\s*=>\s*\(\s*[\w$]+\s*\|\|\s*\(\s*[\w$]+\s*\(\s*\(\s*[\w$]+\s*=\s*\{\s*exports\s*:\s*\{\s*\}\s*\}\s*\)\s*\.exports/;
+
+export function isCommonJsWrapper(value) {
+  try {
+    return typeof value === "function" && value.length === 0 &&
+      COMMONJS_WRAPPER.test(Function.prototype.toString.call(value));
+  } catch {
+    return false;
+  }
+}
+
+/** Steam's UI runs on Vite (ES module chunks) instead of webpack. */
+export function isViteSteamUi(target = globalThis) {
+  if (Array.isArray(target.webpackChunksteamui)) {
+    return false;
+  }
+  try {
+    return Boolean(target.document?.querySelector?.('script[type="module"][src*="library.js"]'));
+  } catch {
+    return false;
+  }
+}
+
+/** URLs of the Steam UI chunks this document has already loaded. */
+export function getLoadedViteChunkUrls(target = globalThis) {
+  const urls = new Set();
+  const add = (value) => {
+    try {
+      const url = new URL(String(value || ""), target.location?.href);
+      if (/\/(?:chunk(?:~|%7E)[^/?#]+|library)\.js$/i.test(url.pathname) && url.origin === new URL(target.location?.href).origin) {
+        urls.add(url.href);
+      }
+    } catch {
+      // ignore foreign or broken URLs
+    }
+  };
+  try {
+    for (const entry of target.performance?.getEntriesByType?.("resource") || []) {
+      if (entry.initiatorType === "script" || entry.initiatorType === "link" || entry.initiatorType === "other" || /\.js(\?|$)/.test(entry.name)) {
+        add(entry.name);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    for (const script of target.document?.querySelectorAll?.('script[type="module"][src]') || []) add(script.src);
+    for (const link of target.document?.querySelectorAll?.('link[rel="modulepreload"][href]') || []) add(link.href);
+  } catch {
+    // ignore
+  }
+  return [...urls];
+}
+
+/** Turns module namespaces into the core's { id, exports } list, adding CommonJS libraries. */
+export function collectViteModules(namespaces) {
+  const modules = [];
+  const seenLibraries = new Set();
+  for (const { id, namespace } of namespaces) {
+    if (!namespace || typeof namespace !== "object") {
+      continue;
+    }
+    modules.push({ id, exports: namespace });
+    for (const key of Object.keys(namespace)) {
+      let value;
+      try {
+        value = namespace[key];
+      } catch {
+        continue;
+      }
+      if (!isCommonJsWrapper(value)) {
+        continue;
+      }
+      try {
+        const library = value();
+        if (library && (typeof library === "object" || typeof library === "function") && !seenLibraries.has(library)) {
+          seenLibraries.add(library);
+          modules.push({ id: `${id}#${key}`, exports: library });
+        }
+      } catch {
+        // a library that cannot initialize here
+      }
+    }
+  }
+  return modules;
+}
+
+/** Imports Steam's loaded chunks (same URLs, same instances) and caches them as modules. */
+export function loadViteModules({ refresh = false, target = globalThis, importer } = {}) {
+  if (viteLoading && !refresh) {
+    return viteLoading;
+  }
+  // Lets Steam's later chunks show up in the resource list (default buffer: 250 entries).
+  try {
+    target.performance?.setResourceTimingBufferSize?.(5000);
+  } catch {
+    // ignore
+  }
+  const load = importer || ((url) => import(/* @vite-ignore */ url));
+  const urls = getLoadedViteChunkUrls(target);
+  viteLoading = Promise.all(urls.map((url) =>
+    Promise.resolve()
+      .then(() => load(url))
+      .then((namespace) => ({ id: url, namespace }), () => null)))
+    .then((results) => {
+      viteModules = collectViteModules(results.filter(Boolean));
+      viteLoadedAt = Date.now();
+      cachedModules = null;
+      return viteModules;
+    })
+    .catch((error) => {
+      warn("Steam's Vite chunks could not be loaded", error);
+      viteModules = viteModules || [];
+      return viteModules;
+    });
+  return viteLoading;
+}
+
 /** All module export objects, resolved once and cached (like Decky's module cache). */
 export function getModules({ refresh = false } = {}) {
   if (cachedModules && !refresh) {
@@ -71,6 +205,16 @@ export function getModules({ refresh = false } = {}) {
 
   const require = getWebpackRequire();
   if (!require?.m) {
+    if (isViteSteamUi()) {
+      // Steam loads UI chunks lazily: rescan now and then (asynchronous; the
+      // next call sees the result).
+      if (refresh && Date.now() - viteLoadedAt > 2000) {
+        void loadViteModules({ refresh: true });
+      } else if (!viteLoading) {
+        void loadViteModules();
+      }
+      return viteModules || [];
+    }
     return [];
   }
 
@@ -160,6 +304,168 @@ export function findExportBySource(...needles) {
     const source = getSourceText(value);
     return source && needles.every((needle) => source.includes(needle));
   });
+}
+
+// ---------------------------------------------------------------------------
+// Element type watcher (Steam's Vite build)
+// ---------------------------------------------------------------------------
+//
+// Vite chunks export only what other chunks import: most of Steam's component
+// classes (the library context menu, the game details sections...) are local
+// to a chunk and unreachable through module namespaces. Every element is still
+// created through the shared jsx runtime (`(0,Y.jsx)(Type, props)` reads the
+// property on each call), so a watcher sees the component type when Steam
+// creates the element, before React instantiates it: a prototype patch made
+// then already applies to that very first render. The runtime functions are
+// wrapped only while a watcher waits and restored once the last one matched.
+
+const elementTypeWatchers = new Set();
+const jsxHookTargets = []; // { owner, key, original, wrapped }
+let jsxHookRetryTimer = 0;
+
+/** Steam's jsx runtimes (react/jsx-runtime exports) and React itself (createElement). */
+export function findElementFactories() {
+  const factories = [];
+  const seen = new Set();
+  for (const { exports: moduleExports } of getModules()) {
+    try {
+      if (
+        moduleExports &&
+        typeof moduleExports === "object" &&
+        !seen.has(moduleExports) &&
+        typeof moduleExports.jsx === "function" &&
+        typeof moduleExports.jsxs === "function" &&
+        "Fragment" in moduleExports
+      ) {
+        seen.add(moduleExports);
+        factories.push({ owner: moduleExports, keys: ["jsx", "jsxs"] });
+      }
+    } catch {
+      // ignore exotic exports
+    }
+  }
+  const react = getReact();
+  if (react && typeof react.createElement === "function" && !seen.has(react)) {
+    factories.push({ owner: react, keys: ["createElement"] });
+  }
+  return factories;
+}
+
+function onElementTypeCreated(type) {
+  if (typeof type !== "function") {
+    return;
+  }
+  for (const watcher of [...elementTypeWatchers]) {
+    if (watcher.seen.has(type)) {
+      continue;
+    }
+    watcher.seen.add(type);
+    let matched = false;
+    try {
+      matched = Boolean(watcher.predicate(type));
+    } catch {
+      matched = false;
+    }
+    if (!matched) {
+      continue;
+    }
+    elementTypeWatchers.delete(watcher);
+    try {
+      watcher.onMatch(type);
+    } catch (error) {
+      warn(`Element type watcher ${watcher.label} failed`, error);
+    }
+  }
+  if (!elementTypeWatchers.size) {
+    releaseElementTypeHooks();
+  }
+}
+
+function installElementTypeHooks(factories) {
+  if (jsxHookTargets.length) {
+    return true;
+  }
+  for (const { owner, keys } of factories || []) {
+    for (const key of keys) {
+      const original = owner?.[key];
+      if (typeof original !== "function" || original.__tfsElementTypeHook) {
+        continue;
+      }
+      const wrapped = function tfsElementTypeHook(type) {
+        if (elementTypeWatchers.size) {
+          onElementTypeCreated(type);
+        }
+        return original.apply(this, arguments);
+      };
+      wrapped.__tfsElementTypeHook = true;
+      wrapped.__tfsOriginal = original;
+      try {
+        owner[key] = wrapped;
+      } catch {
+        continue;
+      }
+      if (owner[key] === wrapped) {
+        jsxHookTargets.push({ owner, key, original, wrapped });
+      }
+    }
+  }
+  return jsxHookTargets.length > 0;
+}
+
+function releaseElementTypeHooks() {
+  if (jsxHookRetryTimer) {
+    clearTimeout(jsxHookRetryTimer);
+    jsxHookRetryTimer = 0;
+  }
+  for (const target of jsxHookTargets.splice(0)) {
+    try {
+      // Leave a later wrapper in place: ours just passes through then.
+      if (target.owner[target.key] === target.wrapped) {
+        target.owner[target.key] = target.original;
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function ensureElementTypeHooks(factories) {
+  if (!elementTypeWatchers.size || installElementTypeHooks(factories || findElementFactories())) {
+    return;
+  }
+  // Steam's chunks are still loading: try again shortly, as long as anyone waits.
+  if (!jsxHookRetryTimer && !factories) {
+    jsxHookRetryTimer = setTimeout(() => {
+      jsxHookRetryTimer = 0;
+      getModules({ refresh: true });
+      ensureElementTypeHooks();
+    }, 1000);
+  }
+}
+
+/**
+ * Calls onMatch(type) once with the first component type (function or class)
+ * Steam creates an element for that satisfies predicate(type). Returns a
+ * function that cancels the watch. `factories` is for tests.
+ */
+export function watchElementTypes(predicate, onMatch, { label = "watcher", factories } = {}) {
+  if (typeof predicate !== "function" || typeof onMatch !== "function") {
+    return () => {};
+  }
+  const watcher = { predicate, onMatch, label, seen: new WeakSet() };
+  elementTypeWatchers.add(watcher);
+  ensureElementTypeHooks(factories);
+  return () => {
+    elementTypeWatchers.delete(watcher);
+    if (!elementTypeWatchers.size) {
+      releaseElementTypeHooks();
+    }
+  };
+}
+
+/** Number of pending watchers and wrapped factories (diagnostics, tests). */
+export function getElementTypeWatchState() {
+  return { watchers: elementTypeWatchers.size, hooks: jsxHookTargets.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +931,20 @@ function DefaultTabIcon(React) {
   );
 }
 
+/**
+ * A memo component Steam has mounted whose (unpatched) render source contains
+ * the needle, as { value } like findModuleExport. Used where Vite keeps the
+ * component chunk-local instead of exporting it.
+ */
+export function findMountedMemoComponent(needle, root = getReactRoot()) {
+  const fiber = findInFiberTree(root, (node) => {
+    const type = node?.elementType;
+    return type && typeof type === "object" && typeof type.type === "function" &&
+      getSourceText(getUnpatched(type.type)).includes(needle);
+  }, 80000);
+  return fiber ? { module: null, key: null, value: fiber.elementType } : null;
+}
+
 function createTabsHook(core) {
   const React = getReact();
   const h = React.createElement;
@@ -719,10 +1039,13 @@ function createTabsHook(core) {
     return patch;
   }
 
+  // webpack exports them; Vite keeps them chunk-local, so take them from the mounted tree.
   const browserView = findModuleExport((value) =>
-    typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuBrowserView"));
+    typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuBrowserView")) ||
+    findMountedMemoComponent("QuickAccessMenuBrowserView");
   const embedded = findModuleExport((value) =>
-    typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuEmbedded"));
+    typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuEmbedded")) ||
+    findMountedMemoComponent("QuickAccessMenuEmbedded");
 
   if (!browserView) {
     throw new Error("Steam's Quick Access menu component was not found.");
@@ -1143,6 +1466,36 @@ function findRouteComponent() {
   return null;
 }
 
+/**
+ * Vite keeps react-router's Route chunk-local. Steam's route list (a Switch)
+ * holds every Route element in its props, mounted or not: take the element
+ * type found there whose source is react-router's Route.
+ */
+export function findRouteComponentInFiber(routerFiber) {
+  if (!routerFiber) {
+    return null;
+  }
+  let found = null;
+  findInFiberTree(routerFiber.child || routerFiber, (node) => {
+    const children = node?.memoizedProps?.children;
+    if (!Array.isArray(children)) {
+      return false;
+    }
+    for (const child of children) {
+      const type = child?.type;
+      if (typeof type === "function" && typeof child?.props?.path === "string") {
+        const source = getSourceText(type);
+        if (source.includes("routePath:") || source.includes(".match?.path") || source.includes("computedMatch")) {
+          found = type;
+          return true;
+        }
+      }
+    }
+    return false;
+  }, 20000);
+  return found;
+}
+
 function findGamepadRouterFiber() {
   return findInFiberTree(getReactRoot(), (node) => {
     const type = node?.elementType?.type;
@@ -1380,8 +1733,8 @@ function createRouterHook(routes = new Map()) {
       return false;
     }
 
-    Route = findRouteComponent();
     routerFiber = findGamepadRouterFiber();
+    Route = findRouteComponent() || findRouteComponentInFiber(routerFiber);
     if (!Route || !routerFiber) {
       return false;
     }
@@ -1568,7 +1921,15 @@ export async function start({ apiBase = "", version = "" } = {}) {
     // Registered windows and sheets survive core updates.
     css: previous?.css && typeof previous.css.add === "function" ? previous.css : createCssManager(),
     errors: [],
-    webpack: { getWebpackRequire, getModules, findModule, findModuleExport, findExportBySource, getSourceText },
+    // On Steam's Vite build getModules() lists the loaded ES module chunks
+    // (namespaces plus CommonJS libraries); getWebpackRequire() returns null.
+    webpack: {
+      getWebpackRequire, getModules, findModule, findModuleExport, findExportBySource, getSourceText,
+      isVite: () => isViteSteamUi(), loadViteModules, findMountedMemoComponent,
+      // Chunk-local component types (Vite): seen when Steam creates their elements.
+      watchElementTypes, getElementTypeWatchState,
+    },
+    moduleSystem: "unknown",
     react: { getReact, getReactRoot, findInFiberTree, findInReactTree },
     patch: { afterPatch, getUnpatched },
     get React() {
@@ -1586,6 +1947,9 @@ export async function start({ apiBase = "", version = "" } = {}) {
     },
     deinit() {
       core.ready = false;
+      // Watchers re-arm on the core that replaces this one.
+      elementTypeWatchers.clear();
+      releaseElementTypeHooks();
       try {
         core.tabs?.deinit();
       } catch (error) {
@@ -1614,7 +1978,8 @@ async function attachToSteam(core) {
   let lastRefreshAt = 0;
   const findQuickAccessRenderer = () => {
     const match = findModuleExport((value) =>
-      typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuBrowserView"));
+      typeof value?.type === "function" && getSourceText(value).includes("QuickAccessMenuBrowserView")) ||
+      (isViteSteamUi() ? findMountedMemoComponent("QuickAccessMenuBrowserView") : null);
     if (!match && Date.now() - lastRefreshAt > 2000) {
       // Steam loads UI chunks lazily; rescan the registry now and then.
       lastRefreshAt = Date.now();
@@ -1625,8 +1990,26 @@ async function attachToSteam(core) {
   };
 
   try {
-    await waitFor(() => getWebpackRequire() && getReact(), { timeoutMs: 120000 });
-    await waitFor(findQuickAccessRenderer, { timeoutMs: 120000 });
+    if (!getWebpackRequire() && isViteSteamUi()) {
+      core.moduleSystem = "vite";
+      await loadViteModules();
+    }
+    await waitFor(() => {
+      if (getWebpackRequire()) {
+        core.moduleSystem = "webpack";
+      } else if (isViteSteamUi()) {
+        core.moduleSystem = "vite";
+        getModules({ refresh: true });
+      } else {
+        return null;
+      }
+      return getReact();
+    }, { timeoutMs: 120000 });
+    // On Vite the menu is found in the mounted tree, which may only exist once
+    // Big Picture shows it: keep looking (gently) for longer.
+    await waitFor(findQuickAccessRenderer, isViteSteamUi()
+      ? { timeoutMs: 30 * 60000, intervalMs: 1000 }
+      : { timeoutMs: 120000 });
   } catch (error) {
     core.errors.push(String(error?.message || error));
     warn("Steam UI runtime not ready", error);

@@ -185,8 +185,9 @@ internal static class XboxLiveAuthService
             cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
+            var detail = await ReadMicrosoftErrorAsync(response, cancellationToken).ConfigureAwait(false);
             throw new InvalidOperationException(
-                $"Microsoft sign-in failed (HTTP {(int)response.StatusCode}).");
+                $"Microsoft sign-in failed (HTTP {(int)response.StatusCode}){detail}");
         }
         using var document = JsonDocument.Parse(
             await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false));
@@ -211,6 +212,7 @@ internal static class XboxLiveAuthService
     {
         string userToken = string.Empty;
         var lastStatus = 0;
+        var lastDetail = string.Empty;
         foreach (var prefix in new[] { "d=", "t=" })
         {
             using var request = JsonRequest(
@@ -233,6 +235,7 @@ internal static class XboxLiveAuthService
             lastStatus = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode)
             {
+                lastDetail = await ReadXboxErrorAsync(response, cancellationToken).ConfigureAwait(false);
                 continue;
             }
             using var document = JsonDocument.Parse(
@@ -243,7 +246,7 @@ internal static class XboxLiveAuthService
         if (string.IsNullOrWhiteSpace(userToken))
         {
             throw new InvalidOperationException(
-                $"Xbox user authentication failed (HTTP {lastStatus}).");
+                $"Xbox user authentication failed (HTTP {lastStatus}){lastDetail}");
         }
 
         using var xstsRequest = JsonRequest(
@@ -264,8 +267,9 @@ internal static class XboxLiveAuthService
             cancellationToken).ConfigureAwait(false);
         if (!xstsResponse.IsSuccessStatusCode)
         {
+            var detail = await ReadXboxErrorAsync(xstsResponse, cancellationToken).ConfigureAwait(false);
             throw new InvalidOperationException(
-                $"Xbox security authorization failed (HTTP {(int)xstsResponse.StatusCode}).");
+                $"Xbox security authorization failed (HTTP {(int)xstsResponse.StatusCode}){detail}");
         }
         using var xstsDocument = JsonDocument.Parse(
             await xstsResponse.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false));
@@ -296,6 +300,100 @@ internal static class XboxLiveAuthService
                 ? expiry
                 : DateTimeOffset.UtcNow.AddHours(1),
             refreshToken);
+    }
+
+    /// <summary>
+    /// ": AADSTS…: reason." from a Microsoft identity error body, or ".".
+    /// Without it every failure read only "HTTP 400" (2026-11-19).
+    /// </summary>
+    internal static async Task<string> ReadMicrosoftErrorAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return DescribeMicrosoftError(text);
+        }
+        catch
+        {
+            return ".";
+        }
+    }
+
+    internal static string DescribeMicrosoftError(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var error = OptionalText(document.RootElement, "error");
+            var description = OptionalText(document.RootElement, "error_description");
+            // Drop the trace/correlation tail Microsoft appends.
+            var cut = description.IndexOf(" Trace ID:", StringComparison.OrdinalIgnoreCase);
+            if (cut > 0)
+            {
+                description = description[..cut];
+            }
+
+            description = description.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (description.Length > 300)
+            {
+                description = description[..300] + "…";
+            }
+
+            var combined = string.Join(" - ", new[] { error, description }.Where(value => !string.IsNullOrWhiteSpace(value)));
+            return string.IsNullOrWhiteSpace(combined) ? "." : $": {combined}";
+        }
+        catch
+        {
+            return ".";
+        }
+    }
+
+    /// <summary>": reason (XErr …)." from an Xbox auth error, or ".".</summary>
+    internal static async Task<string> ReadXboxErrorAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        var xerr = response.Headers.TryGetValues("x-err", out var headerValues)
+            ? headerValues.FirstOrDefault() ?? string.Empty
+            : string.Empty;
+        var message = string.Empty;
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                using var document = JsonDocument.Parse(text);
+                if (document.RootElement.TryGetProperty("XErr", out var xerrNode))
+                {
+                    xerr = xerrNode.ValueKind == JsonValueKind.Number
+                        ? xerrNode.GetRawText()
+                        : xerrNode.GetString() ?? xerr;
+                }
+
+                message = OptionalText(document.RootElement, "Message");
+            }
+        }
+        catch
+        {
+        }
+
+        var known = xerr switch
+        {
+            "2148916227" => "this account is banned from Xbox",
+            "2148916229" => "this account cannot use Xbox Live right now (parental settings)",
+            "2148916233" => "this Microsoft account has no Xbox profile yet; sign in once on xbox.com to create one",
+            "2148916234" => "the Xbox terms of use have not been accepted; sign in once on xbox.com",
+            "2148916235" => "Xbox Live is not available in this account's country",
+            "2148916236" or "2148916237" => "this account needs adult verification on xbox.com",
+            "2148916238" => "this is a child account; an adult has to add it to a Microsoft family",
+            _ => string.Empty,
+        };
+        var parts = new[] { known, message, string.IsNullOrWhiteSpace(xerr) ? string.Empty : $"XErr {xerr}" }
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .ToArray();
+        return parts.Length == 0 ? "." : $": {string.Join(" - ", parts)}.";
     }
 
     private static HttpRequestMessage JsonRequest(string uri, object body)

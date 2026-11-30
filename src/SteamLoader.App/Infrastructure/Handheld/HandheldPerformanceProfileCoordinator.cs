@@ -15,7 +15,7 @@ internal sealed class HandheldPerformanceProfileCoordinator
     {
         _performanceService = performanceService;
         _notificationService = notificationService;
-        _gameMonitor = new HybridGameProcessMonitor(steamRootPath, performanceService.HasProfile);
+        _gameMonitor = new HybridGameProcessMonitor(steamRootPath, performanceService.ListExecutableProfiles);
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)

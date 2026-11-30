@@ -79,6 +79,18 @@ public sealed class SteamLoaderSettingsService
         }
     }
 
+    /// <summary>
+    /// The saved startup mode only (cheap: no device or Gaming Home lookups),
+    /// for the tray app to follow a mode switch made in Steam.
+    /// </summary>
+    public string GetStartupMode()
+    {
+        lock (_gate)
+        {
+            return ResolveStartupMode(LoadSettings());
+        }
+    }
+
     public SteamLoaderGeneralSettingsSnapshot EnsureDefaultConsoleModeEnabled()
     {
         lock (_gate)
@@ -110,12 +122,9 @@ public sealed class SteamLoaderSettingsService
                     _legacyXboxModeCleanup.Run(leaveActiveSession: false);
                 }
 
-                var targetMode = string.Equals(
-                    NormalizeStartupMode(settings.StartupMode),
-                    SteamLoaderRuntime.StartupModeTray,
-                    StringComparison.Ordinal)
-                    ? SteamLoaderRuntime.StartupModeTray
-                    : SteamLoaderRuntime.StartupModeConsole;
+                // eTray and Manual stay what they are; only the removed modes
+                // become Console Mode.
+                var targetMode = NormalizeStartupMode(settings.StartupMode);
                 var migratedMode = TryApplyStartupModeWithTrayFallback(targetMode);
                 if (migratedMode is null)
                 {
@@ -208,7 +217,9 @@ public sealed class SteamLoaderSettingsService
             SteamStartupDiagnostics.Write($"startup mode {mode} could not be applied: {exception.Message}");
         }
 
-        if (!string.Equals(mode, SteamLoaderRuntime.StartupModeTray, StringComparison.Ordinal))
+        // Manual never falls back to eTray: that would add the autostart the
+        // user just chose to get rid of.
+        if (SteamLoaderRuntime.IsConsoleStartupMode(mode))
         {
             try
             {
@@ -329,6 +340,14 @@ public sealed class SteamLoaderSettingsService
                     _shellService.SetExplorerShell();
                     _autostartService.SetEnabled(_executablePath, SteamLoaderRuntime.AutostartArguments, true);
                     break;
+                case SteamLoaderRuntime.StartupModeManual:
+                    // No autostart at all: the Run value is already gone above.
+                    // Unlike eTray, a leftover sign-in task would still start
+                    // TFS, so its removal must succeed (the caller then
+                    // re-applies the previous mode and reports the error).
+                    _shellService.SetExplorerShell();
+                    _consoleStartTask.Unregister();
+                    break;
                 default:
                     // Console Mode. Explorer first: if the sign-in task cannot be
                     // created, the caller re-applies the previous mode and Windows
@@ -357,6 +376,10 @@ public sealed class SteamLoaderSettingsService
         {
             SteamLoaderRuntime.StartupModeTray => explorerEnabled && trayEnabled,
             SteamLoaderRuntime.StartupModeConsole => explorerEnabled && !trayEnabled && _consoleStartTask.IsRegistered(),
+            SteamLoaderRuntime.StartupModeManual => explorerEnabled &&
+                !trayEnabled &&
+                !_consoleStartTask.IsRegistered() &&
+                !_consoleStartTask.IsDisabledForThisExecutable(),
             _ => false
         };
 
@@ -556,6 +579,24 @@ public sealed class SteamLoaderSettingsService
             var settings = LoadSettings() with { GameBarControllerAutomation = enabled };
             SaveSettings(settings);
             return CreateSnapshot(settings);
+        }
+    }
+
+    /// <summary>
+    /// SaveOverlay: bring Big Picture to the front when its STEAM menu or
+    /// Quick Access opens while another window is active. On unless the user
+    /// turned it off.
+    /// </summary>
+    public bool IsSaveOverlayEnabled()
+    {
+        return LoadSettings().SaveOverlay != false;
+    }
+
+    public void SetSaveOverlay(bool enabled)
+    {
+        lock (_gate)
+        {
+            SaveSettings(LoadSettings() with { SaveOverlay = enabled });
         }
     }
 
@@ -1030,6 +1071,7 @@ public sealed class SteamLoaderSettingsService
     {
         var startupMode = ResolveStartupMode(settings);
         var handheld = HandheldDeviceCatalog.Detect();
+        var gamingHome = GamingHome.GetSnapshot();
         return new SteamLoaderGeneralSettingsSnapshot(
             RunOnWindowsSignIn: true,
             StartupMode: startupMode,
@@ -1050,11 +1092,39 @@ public sealed class SteamLoaderSettingsService
             Plugins: BuildPluginStates(settings),
             NotificationScalePercent: NormalizeNotificationScalePercent(settings.NotificationScalePercent),
             GameBarControllerAutomation: settings.GameBarControllerAutomation != false,
-            WindowsXboxModeConflict: SteamLoaderRuntime.IsConsoleStartupMode(startupMode) && XboxModeDetector.IsEnabled());
+            // With TFS as the selected home app the two do not conflict: the
+            // full screen experience starts TFS and the console task yields.
+            WindowsXboxModeConflict: SteamLoaderRuntime.IsConsoleStartupMode(startupMode) &&
+                !gamingHome.Selected &&
+                XboxModeDetector.IsEnabled(),
+            XboxGamingHome: gamingHome);
     }
 
     /// <summary>Reads Windows' own Xbox Mode; replaceable in tests.</summary>
     internal WindowsXboxModeDetector XboxModeDetector { get; init; } = new();
+
+    /// <summary>Optional Xbox full screen experience home app; replaceable in tests.</summary>
+    internal XboxGamingHomeService GamingHome { get; init; } = XboxGamingHomeService.Shared;
+
+    public async Task<SteamLoaderGeneralSettingsSnapshot> SetXboxGamingHomeEnabledAsync(bool enabled, CancellationToken cancellationToken)
+    {
+        if (enabled)
+        {
+            await GamingHome.EnableAsync(_executablePath, cancellationToken);
+        }
+        else
+        {
+            await GamingHome.DisableAsync(cancellationToken);
+        }
+
+        return GetSnapshot();
+    }
+
+    public SteamLoaderGeneralSettingsSnapshot OpenXboxGamingHomeWindowsSettings()
+    {
+        GamingHome.OpenWindowsSettings();
+        return GetSnapshot();
+    }
 
     private static string NormalizeOptionalPath(string? path)
     {
@@ -1078,6 +1148,7 @@ public sealed class SteamLoaderSettingsService
         return mode?.Trim().ToLowerInvariant() switch
         {
             SteamLoaderRuntime.StartupModeTray => SteamLoaderRuntime.StartupModeTray,
+            SteamLoaderRuntime.StartupModeManual => SteamLoaderRuntime.StartupModeManual,
             _ => SteamLoaderRuntime.StartupModeConsole
         };
     }
@@ -1086,7 +1157,8 @@ public sealed class SteamLoaderSettingsService
     {
         var normalized = mode?.Trim().ToLowerInvariant();
         return normalized is SteamLoaderRuntime.StartupModeTray
-            or SteamLoaderRuntime.StartupModeConsole;
+            or SteamLoaderRuntime.StartupModeConsole
+            or SteamLoaderRuntime.StartupModeManual;
     }
 
     private static bool IsLegacyXboxStartupMode(string? mode)
@@ -1227,6 +1299,8 @@ public sealed class SteamLoaderSettingsService
         public int? NotificationScalePercent { get; init; }
 
         public bool? GameBarControllerAutomation { get; init; }
+
+        public bool? SaveOverlay { get; init; }
 
         public SteamLoaderSplashScreenSettingsData? SplashScreen { get; init; }
 

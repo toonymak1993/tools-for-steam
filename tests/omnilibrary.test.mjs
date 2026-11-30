@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -230,7 +230,7 @@ test("OmniLibrary overview links to one page per library with real store logos",
   assert.match(popup, /title: localLibrary \? "ROM Folder" : "Install & Downloads"/);
 });
 
-test("Steam's Play button is never touched; OmniLibrary downloads run from their own game page row", () => {
+test("installed games keep Steam's own Play; downloads use Steam's action button through an overview proxy plus the game page row", () => {
   const surface = read("src/SteamLoader.App/Assets/xbox-library-surface.js");
   const downloads = read("src/SteamLoader.App/Assets/download-core.js");
   const host = read("src/SteamLoader.App/Hosting/SteamLoaderBackgroundHost.cs");
@@ -257,6 +257,12 @@ test("Steam's Play button is never touched; OmniLibrary downloads run from their
   assert.match(downloads, /summary\.pluginEnabled !== true/);
   assert.doesNotMatch(downloads, /nodeValue/);
   assert.doesNotMatch(downloads, /querySelectorAll/);
+  // Steam's button is steered through React (overview proxy + OnClick seam),
+  // never by DOM relabelling, and an installed game is always left stock so
+  // Steam's RunGame (and TFS Curtain's hook on it) runs as for any game.
+  assert.match(downloads, /"bShowStreamingSelector", "ShowStreamingMenu", "strGameActionDetailsOverride"/);
+  assert.match(downloads, /if \(game\.installed \|\| game\.cloudPlayable\) return null;\s*return \{ status: displayStatus\.Install, action: "install" \};/);
+  assert.match(downloads, /if \(!spec \|\| isOverviewLive\(overview\)\) return fallback\(\.\.\.args\);/);
 });
 
 test("enhanced OmniLibrary game pages feed Steam native stores without replacing its details UI", () => {
@@ -713,9 +719,9 @@ test("disabling OmniLibrary removes its owned UI and standalone tab runtime", ()
   assert.match(tabs, /function disableXboxTileObserver\(\)/);
   assert.match(tabs, /function disableActiveRuntimeTimers\(\)/);
   assert.match(tabs, /state\.pluginEnabled = snapshot\?\.pluginEnabled === true/);
-  assert.match(tabs, /if \(!isLibraryTabRuntimeEnabled\(\) \|\| !direction\)/);
+  assert.match(tabs, /if \(!isLibraryTabRuntimeEnabled\(\) \|\| !direction \|\| !isOnLibraryPage\(\)\)/);
   assert.match(tabs, /if \(!runtimeActive\)\s*\{\s*setVirtualActiveTabId\("", true\)/s);
-  assert.match(tabs, /function getEnabledStoreDefinitions\(\)\s*\{\s*if \(!state\.pluginEnabled\)/s);
+  assert.match(tabs, /function getEnabledStoreDefinitions\(\)\s*\{[\s\S]*?if \(nativeStoreTabsOwnLibrary \|\| !state\.pluginEnabled\)/);
   assert.match(tabs, /const omniLibraryRuntimeActive =\s*state\.pluginEnabled && getEnabledStoreDefinitions\(\)\.length > 0/);
   assert.match(
     tabs,
@@ -748,37 +754,21 @@ test("disabling OmniLibrary removes its owned UI and standalone tab runtime", ()
   assert.match(artwork, /removeOmniLibraryUninstallContextRows\(\)/);
 });
 
-test("Tab Hero lives inside OmniLibrary instead of being a separate plugin", () => {
+test("Tab Hero (TabMaster-style tab manager) is removed from OmniLibrary", () => {
   const catalog = read("src/SteamLoader.App/Infrastructure/Settings/SteamLoaderPluginCatalog.cs");
   const host = read("src/SteamLoader.App/Hosting/SteamLoaderBackgroundHost.cs");
   const tabs = read("src/SteamLoader.App/Assets/library-tabs.js");
   const popup = read("src/SteamLoader.App/Assets/quickaccess-popup.js");
 
-  // No own plugin entry: Tab Hero is switched on and off with OmniLibrary.
   assert.doesNotMatch(catalog.toLowerCase(), /tabhero/);
-  // The engine is loaded before both consumers in each injected bundle.
-  assert.match(
-    host,
-    /ReadText\("Assets\/tabhero-engine\.js"\)[\s\S]*?ReadText\("Assets\/quickaccess-popup\.js"\)/,
-  );
-  assert.match(
-    host,
-    /ReadText\("Assets\/tabhero-engine\.js"\)[\s\S]*?ReadText\("Assets\/omnilibrary-tab-topology\.js"\)[\s\S]*?ReadText\("Assets\/library-tabs\.js"\)/,
-  );
-  // One compositor: library-tabs.js builds store tabs and Tab Hero tabs together.
-  assert.match(tabs, /const tabHero = window\.__steamLoaderTabHero/);
-  assert.match(tabs, /state\.tabMasterOwnsLayout !== true/);
-  assert.match(tabs, /isTabHeroEnabled\(\)\s*\?\s*tabHero\.composeTabs\(combinedTabs\)/);
-  assert.match(tabs, /tabHero\.composeTabs\(omniLibraryTabs, \{ observe: false \}\)/);
-  assert.match(tabs, /state\.tabHeroUnsubscribe = tabHero\.subscribe\(/);
-  assert.doesNotMatch(tabs, /localStorage\.removeItem\("ToolsForSteamTabheroSettings/);
-  // Neither script may dispose the engine or wipe its saved layout any more.
-  for (const source of [tabs, popup]) {
-    assert.doesNotMatch(source, /heroSettings\.v1|heroCatalog\.v1|"Tab", "Hero"/);
-  }
-  // The UI is the "Library Tabs" page inside the OmniLibrary plugin.
-  assert.match(popup, /const tabHeroPagePrefix = "tabs"/);
-  assert.match(popup, /slotKey: "omnilibrary-tabhero-entry"/);
+  assert.doesNotMatch(host, /tabhero-engine\.js/);
+  assert.equal(existsSync(new URL("../src/SteamLoader.App/Assets/tabhero-engine.js", import.meta.url)), false);
+  // A copy an older build left in a Steam window is ignored as well.
+  assert.match(tabs, /const tabHero = null;/);
+  assert.doesNotMatch(tabs, /window\.__steamLoaderTabHero\b/);
+  assert.match(popup, /const tabHeroEngine = null;/);
+  assert.doesNotMatch(popup, /window\.__steamLoaderTabHero\b/);
+  assert.match(popup, /function isTabHeroRoute\(route = state\.route\) \{\s*return Boolean\(tabHeroEngine\) &&/);
   assert.match(popup, /\.\.\.\(tabHeroEngine \? \[buildTabHeroEntrySlot\(\)\] : \[\]\)/);
 });
 
@@ -1449,7 +1439,25 @@ test("OmniLibrary sign-in cannot hang and Sign In never blocks on catalog prepar
 
   assert.match(login, /\.WaitAsync\(AuthenticationTimeout\)/);
   assert.match(login, /catch \(TimeoutException\)[\s\S]{0,120}_closeButton\.IsEnabled = true;/);
-  assert.match(api, /OmniLibraryLoginRuntime\.TryActivate\(existing\);/);
+  assert.match(api, /OmniLibraryLoginRuntime\.TryActivate\(existing, descriptor\.Id\);/);
+  // An ordinary window like ORBIT's (2026-11-19): title bar, resizable, never
+  // top-most, placed on Big Picture's monitor. It takes the foreground only
+  // when it opens or Sign In is pressed again, never back from Steam, and
+  // "Back to Steam" / the View button leave it open in the background.
+  assert.doesNotMatch(login, /WindowState = WindowState\.Maximized/);
+  assert.doesNotMatch(login, /ShowWindowRestore/);
+  assert.doesNotMatch(login, /CoverTargetMonitor/);
+  assert.doesNotMatch(login, /Topmost = true/);
+  assert.doesNotMatch(login, /Deactivated \+=/);
+  assert.match(login, /WindowStyle = WindowStyle\.SingleBorderWindow/);
+  assert.match(login, /ResizeMode = ResizeMode\.CanResize/);
+  assert.match(login, /OmniLibraryLoginWindowFocus\.PlaceOnTargetMonitor\(_handle\)/);
+  assert.match(login, /OmniLibraryLoginWindowFocus\.TryBringToForeground\(_handle, keepTopMost: false\)/);
+  assert.match(login, /action == "view"[\s\S]{0,60}SwitchToSteam\(\)/);
+  // Failed requests and sign-in errors are traceable without codes or tokens.
+  assert.match(login, /omnilibrary-signin\.log/);
+  assert.match(login, /e\.Response\.StatusCode >= 400/);
+  assert.match(login, /AddScriptToExecuteOnDocumentCreatedAsync\(\s*OmniLibraryLoginGamepad\.NavigationScript\)/);
   const startLogin = storeSync.slice(
     storeSync.indexOf("public StoreSyncSnapshot StartUnifySteamLogin"),
     storeSync.indexOf("public StoreSyncSnapshot CompleteUnifySteamManualAuth"),

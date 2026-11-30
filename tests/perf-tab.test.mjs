@@ -198,6 +198,28 @@ test("Quick Settings' display section offers the built-in / external screen swit
   assert.match(endpoints, /case "display-output" when isPost:\s+result = service\.SetDisplayOutput\(/);
 });
 
+test("Quick Settings rows render at once from the last known state", () => {
+  const { createStateCache } = load();
+  const store = new Map();
+  let writes = 0;
+  const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => { writes += 1; store.set(key, value); } };
+  const cache = createStateCache("qs", storage);
+  assert.equal(cache.read(), null);
+  const first = { output: { available: true, volume: 40 } };
+  assert.equal(cache.remember(first), first);
+  cache.remember({ output: { available: true, volume: 40 } });
+  assert.equal(writes, 1, "unchanged answers are not written again");
+  // A fresh script (TFS restart, Steam reload) starts with the stored state.
+  assert.equal(JSON.stringify(createStateCache("qs", storage).read()), JSON.stringify(first));
+  assert.equal(createStateCache("broken", { getItem: () => "{", setItem() {} }).read(), null);
+  assert.equal(createStateCache("none", null).read(), null);
+  assert.match(source, /React\.useState\(\(\) => quickSettingsCache\.read\(\)\)/);
+  assert.match(source, /setQs\(holds\.current\.apply\(quickSettingsCache\.remember\(value\)\)\)/);
+  // The backend keeps Windows' audio controller open between QAM visits (re-opening it takes seconds).
+  const audio = read("src/SteamLoader.App/Infrastructure/Audio/CoreAudioOutputDeviceService.cs");
+  assert.match(audio, /ControllerIdleTimeout = TimeSpan\.FromMinutes\(3\)/);
+});
+
 test("the section is patched into Steam's Performance tab through the core", () => {
   assert.match(source, /const perfTabKey = 5; \/\/ EQuickAccessTab\.Perf/);
   assert.match(source, /core\.qam\.patchTab\(perfTabKey,/);

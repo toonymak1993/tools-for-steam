@@ -109,6 +109,15 @@ public sealed class TrailerSettingsStore
                 .OrderByDescending(entry => entry.Value.CheckedAt)
                 .Take(MaxRememberedTitleMatches),
             StringComparer.Ordinal);
+        configuration.YoutubeMatches = new Dictionary<string, TrailerYoutubeMatch>(
+            (configuration.YoutubeMatches ?? new Dictionary<string, TrailerYoutubeMatch>())
+                .Where(entry =>
+                    !string.IsNullOrWhiteSpace(entry.Key) &&
+                    entry.Value is not null &&
+                    (string.IsNullOrEmpty(entry.Value.VideoId) || Overture.OvertureSettingsStore.IsValidVideoId(entry.Value.VideoId)))
+                .OrderByDescending(entry => entry.Value.CheckedAt)
+                .Take(MaxRememberedTitleMatches),
+            StringComparer.Ordinal);
     }
 
     internal static string NormalizeQuality(string? quality) =>

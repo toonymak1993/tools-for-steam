@@ -55,6 +55,14 @@ if ($LASTEXITCODE -ne 0) {
     throw "Handheld replacement runtime preparation failed."
 }
 
+# Xbox full screen experience home app package (signed unless -Unsigned).
+$gamingHomeArguments = @{}
+if ($Unsigned) { $gamingHomeArguments.Unsigned = $true }
+& (Join-Path $PSScriptRoot "build-gaming-home-package.ps1") @gamingHomeArguments
+if ($LASTEXITCODE -ne 0) {
+    throw "Building the Gaming Home package failed."
+}
+
 if (-not $Unsigned) {
     # The installer copies this exe to {app} and also embeds it as the update helper.
     & $signFileScript -Path (Join-Path $projectRoot "dist\portable\ToolsForSteam.exe")

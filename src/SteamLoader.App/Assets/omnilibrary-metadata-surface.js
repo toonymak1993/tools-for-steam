@@ -5,7 +5,7 @@
 // controller hints and layouts remain untouched.
 (() => {
   const apiBase = window.__steamLoaderApiBase || "__STEAMLOADER_API_BASE__";
-  const stateVersion = 31;
+  const stateVersion = 32;
   const domQueryCacheMs = 100;
   const legacyPanelId = "steamtools-omnilibrary-metadata-panel";
   const legacyStyleId = "steamtools-omnilibrary-metadata-style";
@@ -176,6 +176,9 @@
     patchedSectionsPrototype: null,
     renderedOverviewTargets: new WeakSet(),
     renderedSectionTargets: new WeakSet(),
+    viteSectionsWatchCore: null,
+    viteSectionsWatchCancel: null,
+    viteAchievementCapture: null,
     domQueryGeneration: 0,
     domQueryCache: new Map(),
     disposed: false,
@@ -1431,6 +1434,135 @@
     return runtimeRequire;
   }
 
+  // Steam's Vite build (beta since 2026-11) has no webpack registry, and the
+  // game details sections class and the achievement store are local to its
+  // main chunk. The TFS core of this window reports the sections class when
+  // Steam creates its element; the store is taken from MobX the first time
+  // Steam reads one of its observable maps.
+  function getViteCore() {
+    const core = window.__tfs;
+    return core?.webpack && !getWebpackRequire() && core.webpack.isVite?.() ? core : null;
+  }
+
+  function isDetailsSectionsClass(value) {
+    if (typeof value?.prototype?.GetSections !== "function") {
+      return false;
+    }
+    const source = String(value.prototype.GetSections);
+    return source.includes("activity") && source.includes("screenshots");
+  }
+
+  function schedulePatchRefresh() {
+    window.setTimeout(() => {
+      if (!state.disposed) {
+        installNativePatches();
+      }
+    }, 0);
+  }
+
+  function armViteSectionsWatch() {
+    const core = getViteCore();
+    if (!core?.webpack?.watchElementTypes || state.viteSectionsWatchCore === core) {
+      return;
+    }
+    state.viteSectionsWatchCancel?.();
+    state.viteSectionsWatchCore = core;
+    state.viteSectionsWatchCancel = core.webpack.watchElementTypes(
+      isDetailsSectionsClass,
+      (type) => {
+        state.viteSectionsWatchCancel = null;
+        window.__steamToolsOmniMetadataDetailsSectionsPrototype = type.prototype;
+        // The element is being created inside Steam's render: patch right
+        // after it, the rendered-page pass then re-renders the sections.
+        schedulePatchRefresh();
+      },
+      { label: "omnilibrary-details-sections" },
+    );
+  }
+
+  function getMobxAdministrationPrototype() {
+    for (const store of [
+      window.appDetailsStore,
+      window.appActivityStore,
+      window.appStore,
+      window.appAchievementProgressCache,
+    ]) {
+      if (!store || typeof store !== "object") {
+        continue;
+      }
+      try {
+        const symbol = Object.getOwnPropertySymbols(store)
+          .find((candidate) => String(candidate) === "Symbol(mobx administration)");
+        const prototype = symbol ? Object.getPrototypeOf(store[symbol]) : null;
+        if (typeof prototype?.getObservablePropValue_ === "function") {
+          return prototype;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function isAchievementStore(value) {
+    return Boolean(
+      value?.m_mapMyAchievements?.set &&
+      typeof Object.getPrototypeOf(value)?.LoadMyAchievements === "function",
+    );
+  }
+
+  function armViteAchievementStoreCapture() {
+    if (state.viteAchievementCapture || !getViteCore()) {
+      return;
+    }
+    const prototype = getMobxAdministrationPrototype();
+    const original = prototype?.getObservablePropValue_;
+    if (typeof original !== "function" || original.__tfsAchievementCapture) {
+      return;
+    }
+    const restore = () => {
+      if (prototype.getObservablePropValue_ === capture) {
+        prototype.getObservablePropValue_ = original;
+      }
+      state.viteAchievementCapture = null;
+    };
+    // Every read of a MobX observable property passes here with the owner
+    // in target_. One string compare per read until the store shows up.
+    const capture = function tfsAchievementStoreCapture(key) {
+      if (key === "m_mapMyAchievements" || key === "m_mapGlobalAchievements") {
+        const target = this?.target_;
+        if (isAchievementStore(target)) {
+          restore();
+          window.__steamToolsOmniMetadataAchievementStore = target;
+          // Patch the store before the read in progress continues: when
+          // Steam is opening an OmniLibrary page, its LoadMyAchievements
+          // call right after this read must already be ours.
+          try {
+            if (!state.disposed && state.patchedDetailsStore) {
+              installAchievementStorePatches(target);
+              state.patchedAchievementStore = target;
+            }
+          } catch (_) {}
+          schedulePatchRefresh();
+        }
+      }
+      return original.apply(this, arguments);
+    };
+    capture.__tfsAchievementCapture = true;
+    prototype.getObservablePropValue_ = capture;
+    state.viteAchievementCapture = restore;
+  }
+
+  function stopViteDiscovery() {
+    try {
+      state.viteSectionsWatchCancel?.();
+    } catch (_) {}
+    try {
+      state.viteAchievementCapture?.();
+    } catch (_) {}
+    state.viteSectionsWatchCancel = null;
+    state.viteSectionsWatchCore = null;
+    state.viteAchievementCapture = null;
+  }
+
   function findDetailsSectionsPrototype() {
     const cached =
       window.__steamToolsOmniMetadataDetailsSectionsPrototype;
@@ -1439,6 +1571,7 @@
     }
     const runtimeRequire = getWebpackRequire();
     if (!runtimeRequire?.m) {
+      armViteSectionsWatch();
       return null;
     }
     for (const moduleId of Object.keys(runtimeRequire.m)) {
@@ -1481,6 +1614,7 @@
     }
     const runtimeRequire = getWebpackRequire();
     if (!runtimeRequire?.m) {
+      armViteAchievementStoreCapture();
       return null;
     }
     for (const moduleId of Object.keys(runtimeRequire.m)) {
@@ -3232,6 +3366,7 @@
     }
     restoreOriginalState();
     uninstallNativePatches();
+    stopViteDiscovery();
     uninstallPostPlaySync();
     uninstallDetailsUiTracking();
     stopSignInWatch();

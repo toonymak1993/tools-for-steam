@@ -43,11 +43,22 @@ internal static class SteamLoaderRuntime
     // Console Mode: Explorer stays the Windows shell; a per-user sign-in task
     // starts TFS with this argument and TFS covers the desktop until Steam is up.
     public const string ConsoleStartArgument = "--console-start";
+    // Optional Xbox full screen experience integration: the TFS home app
+    // package (src/ToolsForSteam.GamingHome) starts TFS with this argument.
+    // TFS then shows its splash and hands over to Steam Big Picture like a
+    // console start, or brings Big Picture back when TFS already runs.
+    public const string XboxModeArgument = "--xbox-mode";
+    // Elevated helper: turns Windows Developer Mode on, which the home app
+    // package's custom capability needs (one administrator prompt).
+    public const string EnableGamingHomeDeveloperModeArgument = "--enable-gaming-home-developer-mode";
     // Uninstall: drop every startup hook (shell value, Run value, sign-in task).
     public const string RemoveStartupIntegrationArgument = "--remove-startup-integration";
     public const string AutostartValueName = "TFS";
     public const string StartupModeTray = "tray";
     public const string StartupModeConsole = "console";
+    // luis (2026-11-19): no sign-in task, no Run value, no tray icon. TFS runs
+    // only when started by hand and ends together with Steam.
+    public const string StartupModeManual = "manual";
     // Saved by builds that still had Shell Takeover; read only to migrate it.
     public const string LegacyStartupModeShell = "shell";
     public const string GamepadHelperMutexName = "ToolsForSteam.GamepadHelper";
@@ -75,5 +86,13 @@ internal static class SteamLoaderRuntime
     internal static bool IsConsoleStartupMode(string? startupMode)
     {
         return string.Equals(startupMode, StartupModeConsole, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Manual: Windows never starts TFS and TFS shows no tray icon.
+    /// </summary>
+    internal static bool IsManualStartupMode(string? startupMode)
+    {
+        return string.Equals(startupMode, StartupModeManual, StringComparison.OrdinalIgnoreCase);
     }
 }

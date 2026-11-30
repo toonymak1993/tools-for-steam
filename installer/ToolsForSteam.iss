@@ -1,7 +1,7 @@
 #define MyAppName "Tools for Steam"
 #define MyAppShortName "TFS"
-#define MyAppVersion "0.2.0"
-#define MyAppBinaryVersion "0.2.0.0"
+#define MyAppVersion "0.2.1"
+#define MyAppBinaryVersion "0.2.1.0"
 #define MyAppPublisher "GCM - Gaming Console Mode"
 #define MyAppExeName "ToolsForSteam.exe"
 #define MyAppId "{{9A9F0B7E-4C79-4C7D-8E4B-0E0D766E0B72}"
@@ -180,6 +180,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#PayloadDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "{#PayloadDir}\{#MyAppExeName}"; DestName: "ToolsForSteamUpdateHelper.exe"; Flags: dontcopy noencryption
+; Optional Xbox full screen experience home app. Only copied here; TFS
+; registers it for the user only when the user turns it on in Settings.
+Source: "{#PayloadDir}\GamingHome\ToolsForSteam.GamingHome.msix"; DestDir: "{app}\GamingHome"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\src\SteamLoader.App\ThirdParty\PawnIO\COPYING"; DestDir: "{app}\ThirdParty\PawnIO"; DestName: "COPYING-LGPL-2.1.txt"; Flags: ignoreversion
@@ -189,6 +192,9 @@ Source: "..\src\SteamLoader.App\ThirdParty\DiscordSocialSdk\License-Notices.txt"
 Source: "..\src\SteamLoader.App\ThirdParty\DiscordSocialSdk\NOTICE.txt"; DestDir: "{app}\ThirdParty\DiscordSocialSdk"; Flags: ignoreversion
 Source: "..\src\SteamLoader.App\ThirdParty\Legendary\NOTICE.txt"; DestDir: "{app}\ThirdParty\Legendary"; Flags: ignoreversion
 Source: "..\src\SteamLoader.App\ThirdParty\GogDl\NOTICE.txt"; DestDir: "{app}\ThirdParty\GogDl"; Flags: ignoreversion
+Source: "..\src\SteamLoader.App\ThirdParty\TabMaster\NOTICE.txt"; DestDir: "{app}\ThirdParty\TabMaster"; Flags: ignoreversion
+Source: "..\src\SteamLoader.App\ThirdParty\SteamosEgpuManager\NOTICE.txt"; DestDir: "{app}\ThirdParty\SteamosEgpuManager"; Flags: ignoreversion
+Source: "..\src\SteamLoader.App\ThirdParty\SteamosEgpuManager\LICENSE.txt"; DestDir: "{app}\ThirdParty\SteamosEgpuManager"; Flags: ignoreversion
 Source: "..\dist\handheld-runtime\VIIPER\viiper.exe"; DestDir: "{app}\ThirdParty\VIIPER"; Flags: ignoreversion
 Source: "..\dist\handheld-runtime\VIIPER\licenses.txt"; DestDir: "{app}\ThirdParty\VIIPER"; Flags: ignoreversion
 Source: "..\dist\handheld-runtime\VIIPER\VIIPER-v0.7.0-source.zip"; DestDir: "{app}\ThirdParty\VIIPER"; Flags: ignoreversion
@@ -340,6 +346,10 @@ begin
   else if Mode = 'tray' then
   begin
     Result := 'Tray';
+  end
+  else if Mode = 'manual' then
+  begin
+    Result := 'Manual';
   end
   else
   begin
@@ -1437,16 +1447,25 @@ function ReadStartupModeFromSettingsPath(SettingsPath: string): string;
 var
   SettingsJson: AnsiString;
   SettingsJsonLower: string;
+  StartupModeValue: string;
+  KeyPosition: Integer;
 begin
   Result := '';
   if LoadStringFromFile(SettingsPath, SettingsJson) then
   begin
     SettingsJsonLower := LowerCase(string(SettingsJson));
-    if Pos('"startupmode"', SettingsJsonLower) > 0 then
+    KeyPosition := Pos('"startupmode"', SettingsJsonLower);
+    if KeyPosition > 0 then
     begin
+      { Only the value right after the key: "manual" may appear elsewhere. }
+      StartupModeValue := Copy(SettingsJsonLower, KeyPosition + Length('"startupmode"'), 24);
       { The removed Shell Takeover ("shell") and Xbox Mode ("xbox"/"external")
         fall through to Console Mode, which replaces them as the console start. }
-      if Pos('"console"', SettingsJsonLower) > 0 then
+      if Pos('"manual"', StartupModeValue) > 0 then
+      begin
+        Result := 'manual';
+      end
+      else if Pos('"console"', SettingsJsonLower) > 0 then
       begin
         Result := 'console';
       end
@@ -1758,6 +1777,14 @@ end;
 
 function SelectedStartupMode: string;
 begin
+  { Manual (no autostart) is chosen inside Tools for Steam, not on the setup
+    page. An update keeps it, whatever the page shows. }
+  if (UpdateStartupModeToRestore = 'manual') and
+     (WizardSilent or InitialInstallWasUpdate) then
+  begin
+    Result := 'manual';
+    Exit;
+  end;
 #if VariantCustomPages == "0"
   if UpdateStartupModeToRestore = 'tray' then
   begin
@@ -2083,7 +2110,9 @@ var
 begin
   TargetMode := SelectedStartupMode;
   Result := ApplyInstalledStartupMode(TargetMode);
-  if not Result and AllowTrayFallback and (TargetMode <> 'tray') then
+  { Manual never falls back to eTray: that would add the autostart the user
+    turned off. }
+  if not Result and AllowTrayFallback and (TargetMode = 'console') then
   begin
     TargetMode := 'tray';
     Result := ApplyInstalledStartupMode(TargetMode);

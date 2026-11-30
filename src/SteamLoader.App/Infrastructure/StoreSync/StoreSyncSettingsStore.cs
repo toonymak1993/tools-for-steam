@@ -998,6 +998,13 @@ public sealed class UnifySteamStoreConfiguration
     public bool PreferGogGalaxyForLaunch { get; set; }
 
     /// <summary>
+    /// Epic and GOG: installed games with an update start it on their own,
+    /// like in the stores' launchers, one at a time and never while a game
+    /// runs. Off: the update waits for the game page's Update button.
+    /// </summary>
+    public bool AutoUpdateGames { get; set; } = true;
+
+    /// <summary>
     /// Update metadata is intentionally refreshed less often than ownership
     /// membership. This timestamp prevents one GOG manifest request per
     /// installed game on every five-minute library delta.
@@ -1178,6 +1185,13 @@ public sealed class UnifySteamGameCacheEntry
     public string ProcessNames { get; set; } = string.Empty;
 
     public bool HasInstallableAsset { get; set; }
+
+    /// <summary>
+    /// Epic: owned DLC with Windows files of its own (Legendary app names).
+    /// They are installed into the base game's folder after it, like the
+    /// Epic Games Launcher does. Entitlement-only DLC is not listed.
+    /// </summary>
+    public List<string> DlcAppNames { get; set; } = [];
 
     public bool RequiresAccountLink { get; set; }
 

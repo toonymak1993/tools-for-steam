@@ -13,7 +13,7 @@
 //
 // Inspired by TrailerHero for Playhub (MIT, LoZazaMastro); independent code.
 (() => {
-  const version = 8;
+  const version = 9;
 
   // -----------------------------------------------------------------------
   // Pure helpers (also used by tests through window.__tfsTrailerTestHooks)
@@ -380,9 +380,149 @@
     return controller;
   }
 
+  // -----------------------------------------------------------------------
+  // File player (YouTube trailers of games without a Steam trailer)
+  // -----------------------------------------------------------------------
+
+  /**
+   * Plays a direct video address in <video>. YouTube delivers video and audio
+   * as separate streams: the audio plays in a hidden <audio> that follows the
+   * video's play state, position and mute (X still toggles video.muted).
+   * Same controller shape as createDashPlayer.
+   */
+  function createFilePlayer(win, video, movie, options) {
+    const controller = { destroyed: false, error: "", window: { start: 0, end: 0 }, ready: false, wantPlaying: true };
+    const doc = video.ownerDocument;
+    const audio = movie.audioUrl ? doc.createElement("audio") : null;
+    let syncTimer = 0;
+
+    function fail(error) {
+      if (controller.destroyed) return;
+      controller.error = String(error?.message || error || "The trailer could not be played.");
+      options.onError?.(controller.error);
+    }
+
+    function syncAudio(force = false) {
+      if (!audio || controller.destroyed) return;
+      audio.muted = video.muted;
+      audio.volume = video.volume;
+      if (force || Math.abs(audio.currentTime - video.currentTime) > 0.3) {
+        try { audio.currentTime = video.currentTime; } catch {}
+      }
+      if (video.paused) {
+        if (!audio.paused) audio.pause();
+      } else if (audio.paused && !video.muted) {
+        void audio.play().catch(() => {});
+      }
+    }
+
+    function tryPlay() {
+      if (controller.destroyed || !controller.ready || !controller.wantPlaying || !video.paused) return;
+      video.play().catch((error) => {
+        controller.playError = String(error?.name || error);
+        if (!video.muted && !controller.destroyed) {
+          video.muted = true;
+          void video.play().catch(() => {});
+        }
+      });
+    }
+
+    function onLoadedMetadata() {
+      controller.window = playWindow(video.duration || 0, options.trimStart, options.trimEnd);
+      controller.height = video.videoHeight || 0;
+      controller.hasAudio = Boolean(audio) || !movie.audioUrl;
+      controller.ready = true;
+      if (controller.window.start > 0) video.currentTime = controller.window.start;
+      tryPlay();
+    }
+
+    function onTimeUpdate() {
+      const { start, end } = controller.window;
+      if (end > 0 && video.currentTime >= end - 0.15) {
+        video.currentTime = start;
+        syncAudio(true);
+        tryPlay();
+      }
+    }
+
+    function onEnded() {
+      video.currentTime = controller.window.start;
+      syncAudio(true);
+      tryPlay();
+    }
+
+    const onPlay = () => syncAudio(true);
+    const onPause = () => syncAudio();
+    const onSeeked = () => syncAudio(true);
+    const onVolume = () => syncAudio(true);
+    const onError = () => fail(video.error?.message || "The trailer could not be loaded.");
+
+    video.addEventListener("loadedmetadata", onLoadedMetadata);
+    video.addEventListener("timeupdate", onTimeUpdate);
+    video.addEventListener("ended", onEnded);
+    video.addEventListener("canplay", tryPlay);
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPause);
+    video.addEventListener("seeked", onSeeked);
+    video.addEventListener("volumechange", onVolume);
+    video.addEventListener("error", onError);
+    if (audio) {
+      audio.preload = "auto";
+      audio.src = movie.audioUrl;
+      audio.style.display = "none";
+      video.parentElement?.append(audio);
+      syncTimer = win.setInterval(() => syncAudio(), 1000);
+    }
+    video.src = movie.videoUrl;
+
+    controller.play = () => {
+      controller.wantPlaying = true;
+      tryPlay();
+    };
+    controller.pause = () => {
+      controller.wantPlaying = false;
+      try { video.pause(); } catch {}
+      try { audio?.pause(); } catch {}
+    };
+    controller.destroy = () => {
+      if (controller.destroyed) return;
+      controller.destroyed = true;
+      win.clearInterval(syncTimer);
+      video.removeEventListener("loadedmetadata", onLoadedMetadata);
+      video.removeEventListener("timeupdate", onTimeUpdate);
+      video.removeEventListener("ended", onEnded);
+      video.removeEventListener("canplay", tryPlay);
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("pause", onPause);
+      video.removeEventListener("seeked", onSeeked);
+      video.removeEventListener("volumechange", onVolume);
+      video.removeEventListener("error", onError);
+      try { video.pause(); } catch {}
+      try { video.removeAttribute("src"); video.load(); } catch {}
+      if (audio) {
+        try { audio.pause(); } catch {}
+        try { audio.removeAttribute("src"); audio.load(); } catch {}
+        audio.remove();
+      }
+    };
+    return controller;
+  }
+
+  /** A trailer this page can play: Steam DASH or a direct (YouTube) address. */
+  function hasPlayableSource(movie) {
+    return Boolean(movie?.dashH264 || movie?.videoUrl);
+  }
+
+  function createTrailerPlayer(win, video, movie, options) {
+    return movie?.dashH264
+      ? createDashPlayer(win, video, movie.dashH264, options)
+      : createFilePlayer(win, video, movie, options);
+  }
+
   const internals = {
     parseIsoDuration, parseMpd, expandTemplate, segmentCount, segmentIndexAt,
     resolveUrl, pickVideo, pickAudio, appIdFromPath, editorAppIdFromPath, playWindow, createDashPlayer,
+    createFilePlayer, hasPlayableSource, createTrailerPlayer,
   };
   if (window.__tfsTrailerTestHooks === true) {
     window.__tfsTrailerInternals = internals;
@@ -720,7 +860,7 @@
     const { ok, payload } = await api(query).catch(() => ({ ok: false }));
     if (token !== state.sessionToken || !ok || !payload?.enabled) return;
     const movie = (payload.movies || []).find((item) => item.id === payload.selectedMovieId);
-    if (!movie?.dashH264) return;
+    if (!hasPlayableSource(movie)) return;
 
     const win = bigPictureWindow();
     const doc = win?.document;
@@ -756,7 +896,7 @@
     Object.assign(session, { stage, video, hint });
 
     // Prepare while Steam's artwork is still showing, reveal after the delay.
-    session.player = createDashPlayer(win, video, movie.dashH264, {
+    session.player = createTrailerPlayer(win, video, movie, {
       maxHeight: qualityHeight(settings, win),
       trimStart: payload.overrides?.trimStartSeconds,
       trimEnd: payload.overrides?.trimEndSeconds,
@@ -931,21 +1071,21 @@
       const [error, setError] = React.useState("");
       React.useEffect(() => {
         const video = ref.current;
-        if (!video || !movie?.dashH264) return undefined;
+        if (!video || !hasPlayableSource(movie)) return undefined;
         const win = video.ownerDocument.defaultView;
         setError("");
-        const player = createDashPlayer(win, video, movie.dashH264, {
+        const player = createTrailerPlayer(win, video, movie, {
           maxHeight: Math.min(Number(quality) || 720, 720),
           trimStart,
           trimEnd,
           onError: (message) => setError(message),
         });
         return () => player.destroy();
-      }, [movie?.dashH264, trimStart, trimEnd, quality]);
+      }, [movie?.dashH264, movie?.videoUrl, trimStart, trimEnd, quality]);
       React.useEffect(() => {
         if (ref.current) ref.current.muted = muted;
       }, [muted]);
-      if (!movie?.dashH264) {
+      if (!hasPlayableSource(movie)) {
         return h("div", { style: { aspectRatio: "16 / 9", borderRadius: "8px", background: "rgba(255,255,255,.06)", display: "grid", placeItems: "center", color: "rgba(255,255,255,.6)" } }, "No trailer to preview");
       }
       return h("div", null,
@@ -981,6 +1121,13 @@
           description: "Looks up the same game in the Steam store by its title.",
           checked: settings.matchShortcuts,
           onChange: (matchShortcuts) => onSave({ matchShortcuts }),
+        }),
+        h(Toggle, {
+          key: "youtube",
+          label: "YouTube trailer when Steam has none",
+          description: "Non-Steam games without a Steam trailer play their official trailer from YouTube (uses TFS Overture's YouTube support).",
+          checked: settings.youtubeFallback !== false,
+          onChange: (youtubeFallback) => onSave({ youtubeFallback }),
         }),
       ];
     }

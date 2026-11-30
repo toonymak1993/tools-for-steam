@@ -1,0 +1,14 @@
+Library Tabs
+
+The idea and feature set of the TFS Library Tabs tool (your own Library tabs
+built from filters, Steam's tabs hidden or put in your order, quick tabs,
+inverted filters, "match every / any filter", hide a tab while it is empty)
+come from TabMaster, a Decky Loader plugin for the Steam Deck:
+https://github.com/Tormak9970/TabMaster
+
+Copyright (c) Travis Lane (Tormak) and Jessebofill
+TabMaster is licensed under the GNU General Public License, version 3.
+
+TFS implements the feature from scratch for its own Library tab mechanism
+(Steam's own Library tabs, no DOM changes); no TabMaster source code, text or
+artwork was copied. Thank you to the TabMaster authors for the idea.

@@ -1,6 +1,6 @@
 (() => {
   const apiBase = "__STEAMLOADER_API_BASE__";
-  const stateVersion = 210;
+  const stateVersion = 218;
   const popupScriptVersion = "__STEAMLOADER_SCRIPT_VERSION__";
   // Steam's drawer slide is 300 ms; TFS waits for it before touching bounds.
   const nativeBoundsAnimationMs = 300;
@@ -645,8 +645,10 @@
     window.__steamLoaderExternalGameVisibilityHandler = null;
   }
 
-  // OmniLibrary's tab manager. Its engine is bundled ahead of this script.
-  const tabHeroEngine = window.__steamLoaderTabHero;
+  // Tab Hero (OmniLibrary's TabMaster-style tab manager) was removed on
+  // 17.11.2026: it caused problems for users, and the store tabs are Steam's
+  // own Library tabs now. Without the engine its entry and pages never show.
+  const tabHeroEngine = null;
 
   function createTabHeroUiState() {
     return {
@@ -1152,6 +1154,38 @@
             saving: false,
             error: "",
             snapshot: null,
+          },
+          startupApps: {
+            loading: false,
+            saving: false,
+            busyId: "",
+            error: "",
+            snapshot: null,
+          },
+          egpu: {
+            loading: false,
+            saving: false,
+            busyId: "",
+            error: "",
+            snapshot: null,
+            checks: null,
+            checksLoading: false,
+            armedId: "",
+            armedUntil: 0,
+          },
+          libraryTabs: {
+            loading: false,
+            loaded: false,
+            saving: false,
+            saveTimer: 0,
+            error: "",
+            config: null,
+            known: null,
+            knownRaw: "",
+            previewCache: null,
+            inputVersion: 0,
+            armedId: "",
+            armedUntil: 0,
           },
           developerDebug: {
             messages: {},
@@ -2168,6 +2202,13 @@
           description: "Startup behavior and global loader options",
         },
         {
+          // Windows startup apps; part of Console Mode, hidden in eTray.
+          id: "startup-apps",
+          title: "Startup Apps",
+          description: "Choose which Windows apps start with Console Mode",
+          requiresConsoleMode: true,
+        },
+        {
           id: "system",
           title: "System",
           description: "Windows Update, Bluetooth, and drivers",
@@ -2433,6 +2474,29 @@
       ],
     },
     {
+      // Own Library tabs with filters, Steam's tabs hidden or reordered (idea
+      // from TabMaster). The plugin screen is the tab list; its pages (a tab,
+      // a filter, new tab) are opened from there.
+      id: "library-tabs",
+      title: "Library Tabs",
+      description: "Your own Library tabs with filters, Steam's tabs hidden or reordered",
+      pages: [],
+    },
+    {
+      // External GPU over USB4 / Thunderbolt or OcuLink (Windows port of the
+      // idea of steamos-egpu-manager). The plugin screen itself is the main page.
+      id: "egpu",
+      title: "eGPU",
+      description: "External graphics over USB4, Thunderbolt or OcuLink",
+      pages: [
+        {
+          id: "checks",
+          title: "Check Setup",
+          description: "Port, driver, PCIe link, monitor and power saving",
+        },
+      ],
+    },
+    {
       id: "smart-home",
       title: "Homey",
       description: "Rooms, lights, moods, colors, and Homey flows",
@@ -2477,6 +2541,8 @@
     audio: { eyebrow: "AUDIO CONTROL" },
     performance: { eyebrow: "GAME PERFORMANCE" },
     power: { eyebrow: "SYSTEM CONTROL" },
+    egpu: { eyebrow: "EXTERNAL GRAPHICS" },
+    "library-tabs": { eyebrow: "LIBRARY LAYOUT" },
     hltb: { eyebrow: "GAME INSIGHTS" },
     discord: { eyebrow: "SOCIAL" },
     themes: { eyebrow: "PERSONALIZATION" },
@@ -2573,7 +2639,9 @@
   function getVisiblePluginPages(plugin) {
     const pages = Array.isArray(plugin?.pages) ? plugin.pages : [];
     return pages.filter((page) =>
-      page?.requiresOemSoftware !== true || state.generalSettings.snapshot?.oemSoftwareAvailable === true,
+      (page?.requiresOemSoftware !== true || state.generalSettings.snapshot?.oemSoftwareAvailable === true) &&
+      // Console Mode, eTray and Manual exist; anything but "tray"/"manual" means Console Mode.
+      (page?.requiresConsoleMode !== true || normalizeStartupMode(state.generalSettings.snapshot?.startupMode) === "console"),
     );
   }
 
@@ -8317,6 +8385,22 @@
         };
       }
 
+      if (route.pluginId === libraryTabsPluginId) {
+        const [pageKind, pageArg, pageIndex] = String(route.pageId || "").split("~");
+        if ((pageKind === "filter" || pageKind === "filters") && pageArg) {
+          return {
+            route: { screen: "page", pluginId: libraryTabsPluginId, pageId: `tab~${libraryTabsCustomPrefix}${pageArg}` },
+            fallbackSlotKey: pageKind === "filter"
+              ? `library-tabs-filter-${pageArg}-${pageIndex}`
+              : "library-tabs-add-filter",
+          };
+        }
+        return {
+          route: parseRoute(`plugin:${libraryTabsPluginId}`),
+          fallbackSlotKey: pageKind === "tab" && pageArg ? `library-tabs-row-${pageArg}` : "library-tabs-new",
+        };
+      }
+
       return {
         route: parseRoute(`plugin:${route.pluginId}`),
         fallbackIndex: getPluginPageIndex(route.pluginId, route.pageId),
@@ -9831,6 +9915,49 @@
     );
   }
 
+  function EgpuPluginIcon() {
+    // A graphics card with a cable leaving it.
+    return createElement(
+      "svg",
+      withChildren(
+        {
+          xmlns: "http://www.w3.org/2000/svg",
+          viewBox: "0 0 36 36",
+          fill: "none",
+        },
+        createElement("rect", {
+          x: "5",
+          y: "10",
+          width: "22",
+          height: "13",
+          rx: "2.4",
+          stroke: "currentColor",
+          strokeWidth: "2.2",
+        }),
+        createElement("circle", {
+          cx: "13",
+          cy: "16.5",
+          r: "3.2",
+          stroke: "currentColor",
+          strokeWidth: "2",
+        }),
+        createElement("path", {
+          d: "M19.5 14.5H23M19.5 18.5H23M8 23V26.5M12 23V26.5",
+          stroke: "currentColor",
+          strokeWidth: "2",
+          strokeLinecap: "round",
+        }),
+        createElement("path", {
+          d: "M27 16.5H29.5C30.6 16.5 31.5 17.4 31.5 18.5V27",
+          stroke: "currentColor",
+          strokeWidth: "2.2",
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+        }),
+      ),
+    );
+  }
+
   function PopupsPluginIcon() {
     return createElement(
       "svg",
@@ -10418,6 +10545,10 @@
         return SmartHomePluginIcon;
       case "popups":
         return PopupsPluginIcon;
+      case "egpu":
+        return EgpuPluginIcon;
+      case "library-tabs":
+        return TabHeroPluginIcon;
       case "settings":
         return SettingsPluginIcon;
       default:
@@ -13476,7 +13607,7 @@
   const tabHeroPagePrefix = "tabs";
 
   function isTabHeroRoute(route = state.route) {
-    return route?.screen === "page" &&
+    return Boolean(tabHeroEngine) && route?.screen === "page" &&
       route?.pluginId === "omnilibrary" &&
       String(route?.pageId || "").startsWith(tabHeroPagePrefix);
   }
@@ -20241,6 +20372,1236 @@
     }
   }
 
+  function isStartupAppsRoute(route = state.route) {
+    return route?.screen === "page" && route?.pluginId === "settings" && route?.pageId === "startup-apps";
+  }
+
+  function isStartupAppsBusy() {
+    return state.startupApps.loading || state.startupApps.saving;
+  }
+
+  async function requestStartupApps(path, body) {
+    const response = await fetch(`${apiBase}${path}`, body === undefined
+      ? { cache: "no-store" }
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          cache: "no-store",
+        });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.message || `Startup apps could not be loaded (${response.status}).`);
+    }
+    return payload && typeof payload === "object" ? payload : null;
+  }
+
+  async function loadStartupAppsState() {
+    if (state.startupApps.loading) {
+      return;
+    }
+
+    state.startupApps.loading = true;
+    state.startupApps.error = "";
+    rerenderGeneralSettingsPanel();
+    try {
+      state.startupApps.snapshot = await requestStartupApps("api/startup-apps/state");
+    } catch (error) {
+      state.startupApps.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.startupApps.loading = false;
+      rerenderGeneralSettingsPanel();
+    }
+  }
+
+  // Switching may show one Windows admin prompt (apps for all users), so the
+  // page stays locked until the backend answers with the re-read state.
+  async function changeStartupApps(path, body, busyId) {
+    if (isStartupAppsBusy()) {
+      return;
+    }
+
+    state.startupApps.saving = true;
+    state.startupApps.busyId = busyId;
+    state.startupApps.error = "";
+    rerenderGeneralSettingsPanel();
+    try {
+      const snapshot = await requestStartupApps(path, body);
+      state.startupApps.snapshot = snapshot;
+      state.startupApps.error = snapshot?.message || "";
+    } catch (error) {
+      state.startupApps.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.startupApps.saving = false;
+      state.startupApps.busyId = "";
+      rerenderGeneralSettingsPanel();
+    }
+  }
+
+  function setStartupAppEnabled(entry, enabled) {
+    if (!entry?.id || entry.canChange !== true) {
+      return;
+    }
+    void changeStartupApps(
+      "api/startup-apps/set",
+      { changes: [{ id: entry.id, enabled }] },
+      entry.id,
+    );
+  }
+
+  function disableAllStartupApps() {
+    void changeStartupApps("api/startup-apps/disable-all", {}, "all");
+  }
+
+  // ---- Library Tabs (own Library tabs with filters; idea from TabMaster) ----
+  // The tabs are Steam's own Library tabs, built in Steam's shared context by
+  // library-tabs-core.js inside the splice of omnilibrary-tabs-core.js. This
+  // page edits the layout (saved by TFS under /api/library-tabs/config) and
+  // tells Steam at once over a BroadcastChannel. TabMaster:
+  // https://github.com/Tormak9970/TabMaster (no TabMaster code is used).
+
+  const libraryTabsPluginId = "library-tabs";
+  const libraryTabsChannelName = "ToolsForSteamLibraryTabs";
+  const libraryTabsKnownKey = "ToolsForSteamLibraryTabsKnownV1";
+  const libraryTabsCustomPrefix = "tfs-native-tab-";
+  const libraryTabsMaxTabs = 40;
+  const libraryTabsMaxFilters = 12;
+  const libraryTabsCurrentYear = new Date().getFullYear();
+
+  const libraryTabsFilterTypes = [
+    { type: "installed", title: "Installed", copy: "Games installed on this PC." },
+    { type: "platform", title: "Steam or Non-Steam", copy: "Steam games or non-Steam shortcuts." },
+    { type: "store", title: "OmniLibrary Store", copy: "Games of one OmniLibrary store, such as Xbox or GOG." },
+    { type: "collection", title: "Collection", copy: "Games in one of your Steam collections." },
+    { type: "title", title: "Name", copy: "Names that contain a word. Write /text/ for a regular expression." },
+    { type: "deck", title: "Steam Deck Compatibility", copy: "Verified, Playable, Unsupported or Unknown." },
+    { type: "feature", title: "Steam Feature", copy: "Controller support, co-op, achievements and more." },
+    { type: "review", title: "Review Score", copy: "Steam user reviews or Metacritic." },
+    { type: "playtime", title: "Time Played", copy: "The hours you played a game." },
+    { type: "lastPlayed", title: "Last Played", copy: "Played in the last days, or not." },
+    { type: "purchased", title: "Added to Library", copy: "Bought or added in the last days, or not." },
+    { type: "release", title: "Release Year", copy: "Released in or after a year, or before it." },
+    { type: "size", title: "Size on Disk", copy: "Installed size in GB." },
+    { type: "demo", title: "Demo", copy: "Steam demos." },
+    { type: "comingSoon", title: "Coming Soon", copy: "Games that are not out yet." },
+  ];
+
+  const libraryTabsFeatureOptions = [
+    [28, "Full Controller Support"],
+    [18, "Partial Controller Support"],
+    [2, "Single-player"],
+    [1, "Multi-player"],
+    [9, "Co-op"],
+    [38, "Online Co-op"],
+    [24, "Shared/Split Screen"],
+    [44, "Remote Play Together"],
+    [22, "Steam Achievements"],
+    [23, "Steam Cloud"],
+    [30, "Steam Workshop"],
+    [31, "VR Support"],
+    [62, "Family Sharing"],
+  ];
+  const libraryTabsDeckOptions = [[3, "Verified"], [2, "Playable"], [1, "Unsupported"], [0, "Unknown"]];
+  const libraryTabsIncludeOptions = [
+    ["games", "Games", "Steam games and non-Steam shortcuts."],
+    ["software", "Software", "Steam software."],
+    ["tools", "Tools", "Steam tools, such as Proton or SDKs."],
+    ["music", "Soundtracks", "Soundtracks you own."],
+    ["videos", "Videos", "Steam videos."],
+    ["hidden", "Hidden Games", "Also games you hid in Steam."],
+  ];
+  const libraryTabsHourSteps = [0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
+  const libraryTabsDaySteps = [1, 3, 7, 14, 30, 60, 90, 180, 365, 730];
+  const libraryTabsGbSteps = [1, 2, 5, 10, 20, 30, 50, 75, 100, 150];
+  const libraryTabsScoreSteps = Array.from({ length: 21 }, (_, index) => index * 5);
+  const libraryTabsYearSteps = Array.from({ length: libraryTabsCurrentYear - 1978 }, (_, index) => 1980 + index);
+
+  function libraryTabsFilterDefaults(type) {
+    const known = getLibraryTabsKnown();
+    switch (type) {
+      case "platform": return { platform: "steam" };
+      case "store": return { store: known.stores[0]?.id || "" };
+      case "collection": return { collection: "favorite" };
+      case "title": return { text: "" };
+      case "deck": return { level: 3 };
+      case "feature": return { feature: 28 };
+      case "review": return { score: 80, compare: "atLeast", source: "steam" };
+      case "playtime": return { hours: 1, compare: "atLeast" };
+      case "lastPlayed": return { days: 14, compare: "within" };
+      case "purchased": return { days: 30, compare: "within" };
+      case "release": return { year: libraryTabsCurrentYear - 1, compare: "from" };
+      case "size": return { gb: 10, compare: "atLeast" };
+      default: return {};
+    }
+  }
+
+  // Quick starts (TabMaster calls them Quick Tabs); every one stays editable.
+  const libraryTabsPresets = [
+    { key: "installed", title: "Installed", copy: "Everything installed on this PC.", filters: [{ type: "installed" }] },
+    { key: "recent", title: "Recently Played", copy: "Played in the last 14 days.", filters: [{ type: "lastPlayed", days: 14, compare: "within" }] },
+    { key: "unplayed", title: "Unplayed", copy: "Games you have not played yet.", filters: [{ type: "playtime", hours: 0, compare: "atMost" }] },
+    { key: "non-steam", title: "Non-Steam", copy: "Every non-Steam shortcut.", filters: [{ type: "platform", platform: "non-steam" }] },
+    { key: "controller", title: "Controller", copy: "Full controller support.", filters: [{ type: "feature", feature: 28 }] },
+    { key: "deck", title: "Deck Verified", copy: "Steam Deck Verified games.", filters: [{ type: "deck", level: 3 }] },
+    { key: "coop", title: "Co-op", copy: "Games with co-op.", filters: [{ type: "feature", feature: 9 }] },
+    { key: "favorites", title: "Favorites", copy: "Your Steam favorites.", filters: [{ type: "collection", collection: "favorite" }] },
+    { key: "new", title: "New in Library", copy: "Added in the last 30 days.", filters: [{ type: "purchased", days: 30, compare: "within" }] },
+    { key: "big", title: "Big Installs", copy: "Installed games of 50 GB or more.", filters: [{ type: "installed" }, { type: "size", gb: 50, compare: "atLeast" }] },
+  ];
+
+  function rerenderLibraryTabsPanel() {
+    if (isCurrentPluginRoute(libraryTabsPluginId)) {
+      renderPanelDataRefresh();
+    }
+  }
+
+  function emptyLibraryTabsConfig() {
+    return { version: 1, order: [], hidden: [], tabs: [], holdToMove: true };
+  }
+
+  function normalizeLibraryTabsConfig(raw) {
+    const config = emptyLibraryTabsConfig();
+    if (!raw || typeof raw !== "object") {
+      return config;
+    }
+    const ids = (value) => (Array.isArray(value) ? value : []).map((id) => String(id || "")).filter(Boolean);
+    config.order = ids(raw.order);
+    config.hidden = ids(raw.hidden);
+    // Hold LB/RB in the Library to move the current tab (library-tabs-core.js).
+    config.holdToMove = raw.holdToMove !== false;
+    config.tabs = (Array.isArray(raw.tabs) ? raw.tabs : [])
+      .filter((tab) => tab && typeof tab === "object" && String(tab.id || "").trim())
+      .map((tab) => ({
+        id: String(tab.id),
+        title: String(tab.title || "New Tab"),
+        include: tab.include && typeof tab.include === "object" ? { ...tab.include } : { games: true },
+        match: tab.match === "any" ? "any" : "all",
+        autoHide: tab.autoHide === true,
+        filters: Array.isArray(tab.filters) ? tab.filters.filter((filter) => filter && typeof filter.type === "string").map((filter) => ({ ...filter })) : [],
+      }));
+    return config;
+  }
+
+  function getLibraryTabsConfig() {
+    return state.libraryTabs.config || emptyLibraryTabsConfig();
+  }
+
+  /** Steam's default row, the collections and stores, as Steam last showed them. */
+  function getLibraryTabsKnown() {
+    let raw = "";
+    try {
+      raw = window.localStorage?.getItem(libraryTabsKnownKey) || "";
+    } catch {
+      raw = "";
+    }
+    if (state.libraryTabs.knownRaw !== raw || !state.libraryTabs.known) {
+      let parsed = null;
+      try {
+        parsed = raw ? JSON.parse(raw) : null;
+      } catch {
+        parsed = null;
+      }
+      state.libraryTabs.knownRaw = raw;
+      state.libraryTabs.known = {
+        tabs: Array.isArray(parsed?.tabs) ? parsed.tabs.filter((tab) => tab?.id) : [],
+        collections: Array.isArray(parsed?.collections) ? parsed.collections.filter((entry) => entry?.id) : [],
+        stores: Array.isArray(parsed?.stores) ? parsed.stores.filter((entry) => entry?.id) : [],
+      };
+    }
+    return state.libraryTabs.known;
+  }
+
+  // Same rule as library-tabs-core.js: custom tabs before Soundtracks, saved
+  // order first, unknown tabs right after the tab they follow in Steam's row.
+  function libraryTabsDefaultIds(knownTabs, config) {
+    const steamIds = knownTabs.map((tab) => String(tab.id)).filter((id) => !id.startsWith(libraryTabsCustomPrefix));
+    const customIds = config.tabs.map((tab) => `${libraryTabsCustomPrefix}${tab.id}`);
+    const soundtracks = steamIds.indexOf("Soundtracks");
+    const at = soundtracks >= 0 ? soundtracks : steamIds.length;
+    return [...steamIds.slice(0, at), ...customIds, ...steamIds.slice(at)];
+  }
+
+  function libraryTabsOrderIds(defaultIds, order) {
+    const present = new Set(defaultIds);
+    const result = [];
+    for (const id of Array.isArray(order) ? order : []) {
+      if (present.has(id) && !result.includes(id)) {
+        result.push(id);
+      }
+    }
+    defaultIds.forEach((id, index) => {
+      if (result.includes(id)) {
+        return;
+      }
+      let at = 0;
+      for (let previous = index - 1; previous >= 0; previous -= 1) {
+        const position = result.indexOf(defaultIds[previous]);
+        if (position >= 0) {
+          at = position + 1;
+          break;
+        }
+      }
+      result.splice(at, 0, id);
+    });
+    return result;
+  }
+
+  function getLibraryTabsRows() {
+    const config = getLibraryTabsConfig();
+    const known = getLibraryTabsKnown();
+    const knownById = new Map(known.tabs.map((tab) => [String(tab.id), tab]));
+    const customById = new Map(config.tabs.map((tab) => [`${libraryTabsCustomPrefix}${tab.id}`, tab]));
+    const hidden = new Set(config.hidden);
+    return libraryTabsOrderIds(libraryTabsDefaultIds(known.tabs, config), config.order).map((id) => {
+      const custom = customById.get(id) || null;
+      const seen = knownById.get(id) || null;
+      return {
+        id,
+        title: custom ? custom.title : String(seen?.title || id),
+        kind: custom ? "custom" : seen?.kind === "store" || id.startsWith("tfs-native-") ? "store" : "steam",
+        count: Number.isFinite(seen?.count) ? seen.count : null,
+        hidden: hidden.has(id),
+        tab: custom,
+      };
+    });
+  }
+
+  function libraryTabsKindLabel(kind) {
+    return kind === "custom" ? "Your tab" : kind === "store" ? "OmniLibrary tab" : "Steam tab";
+  }
+
+  // A tab moved in the Library (hold LB/RB): show the new order here too, so
+  // the next change on this page does not undo it.
+  function onLibraryTabsChannelMessage(event) {
+    const data = event?.data;
+    const ui = state.libraryTabs;
+    if (data?.type !== "config-changed" || data.source !== "library" || !data.config || typeof data.config !== "object") {
+      return;
+    }
+    if (ui.saving || ui.saveTimer) {
+      return;
+    }
+    ui.config = normalizeLibraryTabsConfig(data.config);
+    rerenderLibraryTabsPanel();
+  }
+
+  function getLibraryTabsChannel() {
+    try {
+      if (!window.__tfsLibraryTabsChannel && typeof window.BroadcastChannel === "function") {
+        window.__tfsLibraryTabsChannel = new window.BroadcastChannel(libraryTabsChannelName);
+      }
+      const channel = window.__tfsLibraryTabsChannel;
+      if (channel && channel.__tfsLibraryTabsListener !== onLibraryTabsChannelMessage) {
+        // One listener per channel: a newer popup script replaces the old one.
+        if (typeof channel.__tfsLibraryTabsListener === "function") {
+          channel.removeEventListener("message", channel.__tfsLibraryTabsListener);
+        }
+        channel.__tfsLibraryTabsListener = onLibraryTabsChannelMessage;
+        channel.addEventListener("message", onLibraryTabsChannelMessage);
+      }
+    } catch {
+      window.__tfsLibraryTabsChannel = null;
+    }
+    return window.__tfsLibraryTabsChannel || null;
+  }
+
+  function broadcastLibraryTabsConfig(config) {
+    try {
+      getLibraryTabsChannel()?.postMessage({ type: "config-changed", config });
+    } catch {
+      // Steam picks the layout up the next time the Library opens.
+    }
+  }
+
+  async function requestLibraryTabs(body) {
+    const response = await fetch(`${apiBase}api/library-tabs/config`, body === undefined
+      ? { cache: "no-store" }
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          cache: "no-store",
+        });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(payload?.message || `Library Tabs could not be saved (${response.status}).`);
+    }
+    return payload && typeof payload === "object" ? payload : {};
+  }
+
+  async function loadLibraryTabsConfig() {
+    const ui = state.libraryTabs;
+    if (ui.loading || ui.saveTimer || ui.saving) {
+      return;
+    }
+    ui.loading = true;
+    getLibraryTabsChannel();
+    rerenderLibraryTabsPanel();
+    try {
+      ui.config = normalizeLibraryTabsConfig(await requestLibraryTabs());
+      ui.loaded = true;
+      ui.error = "";
+    } catch (error) {
+      ui.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      ui.loading = false;
+      rerenderLibraryTabsPanel();
+    }
+  }
+
+  async function saveLibraryTabsConfig() {
+    const ui = state.libraryTabs;
+    window.clearTimeout(ui.saveTimer);
+    ui.saveTimer = 0;
+    const config = getLibraryTabsConfig();
+    ui.saving = true;
+    try {
+      await requestLibraryTabs(config);
+      ui.error = "";
+      broadcastLibraryTabsConfig(config);
+    } catch (error) {
+      ui.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      ui.saving = false;
+      if (ui.saveTimer === 0 && getLibraryTabsConfig() !== config) {
+        ui.saveTimer = window.setTimeout(() => void saveLibraryTabsConfig(), 200);
+      }
+      rerenderLibraryTabsPanel();
+    }
+  }
+
+  /** Changes the layout: Steam sees it at once, TFS saves it a moment later. */
+  function updateLibraryTabsConfig(mutate, { rerender = true } = {}) {
+    const ui = state.libraryTabs;
+    const next = normalizeLibraryTabsConfig(JSON.parse(JSON.stringify(getLibraryTabsConfig())));
+    mutate(next);
+    ui.config = next;
+    ui.error = "";
+    broadcastLibraryTabsConfig(next);
+    window.clearTimeout(ui.saveTimer);
+    ui.saveTimer = window.setTimeout(() => void saveLibraryTabsConfig(), 400);
+    if (rerender) {
+      rerenderLibraryTabsPanel();
+    }
+  }
+
+  function openLibraryTabsPage(pageId, fromIndex = null) {
+    if (Number.isInteger(fromIndex)) {
+      rememberCurrentRouteIndex(fromIndex);
+    }
+    const route = pageId
+      ? { screen: "page", pluginId: libraryTabsPluginId, pageId }
+      : { screen: "plugin", pluginId: libraryTabsPluginId, pageId: null };
+    requestFreshEntryForRoute(route, 0, 0);
+    setRoute(route);
+  }
+
+  function isLibraryTabsArmed(id) {
+    return state.libraryTabs.armedId === id && Date.now() <= state.libraryTabs.armedUntil;
+  }
+
+  function armOrRunLibraryTabs(id, run) {
+    if (isLibraryTabsArmed(id)) {
+      state.libraryTabs.armedId = "";
+      run();
+      return;
+    }
+    state.libraryTabs.armedId = id;
+    state.libraryTabs.armedUntil = Date.now() + 4000;
+    rerenderLibraryTabsPanel();
+    window.setTimeout(() => {
+      if (state.libraryTabs.armedId === id && Date.now() > state.libraryTabs.armedUntil) {
+        state.libraryTabs.armedId = "";
+        rerenderLibraryTabsPanel();
+      }
+    }, 4100);
+  }
+
+  function moveLibraryTab(rowId, delta, focusSlotKey) {
+    const ids = getLibraryTabsRows().map((row) => row.id);
+    const from = ids.indexOf(rowId);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ids.length) {
+      return;
+    }
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    requestFocusForRoute(state.route, null, focusSlotKey);
+    updateLibraryTabsConfig((config) => {
+      config.order = ids;
+    });
+  }
+
+  function setLibraryTabHidden(rowId, hidden) {
+    const rows = getLibraryTabsRows();
+    if (hidden && rows.filter((row) => !row.hidden && row.id !== rowId).length === 0) {
+      state.libraryTabs.error = "At least one tab has to stay in the Library.";
+      rerenderLibraryTabsPanel();
+      return;
+    }
+    updateLibraryTabsConfig((config) => {
+      config.hidden = config.hidden.filter((id) => id !== rowId);
+      if (hidden) {
+        config.hidden.push(rowId);
+      }
+    });
+  }
+
+  function newLibraryTabId() {
+    return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  function createLibraryTab(preset = null) {
+    if (getLibraryTabsConfig().tabs.length >= libraryTabsMaxTabs) {
+      state.libraryTabs.error = `You can have up to ${libraryTabsMaxTabs} tabs of your own.`;
+      rerenderLibraryTabsPanel();
+      return;
+    }
+    const id = newLibraryTabId();
+    updateLibraryTabsConfig((config) => {
+      config.tabs.push({
+        id,
+        title: preset?.title || "New Tab",
+        include: { games: true },
+        match: "all",
+        autoHide: false,
+        filters: (preset?.filters || []).map((filter) => ({
+          invert: false,
+          ...libraryTabsFilterDefaults(filter.type),
+          ...filter,
+        })),
+      });
+    }, { rerender: false });
+    state.libraryTabs.inputVersion += 1;
+    openLibraryTabsPage(`tab~${libraryTabsCustomPrefix}${id}`);
+  }
+
+  function duplicateLibraryTab(tabId) {
+    const config = getLibraryTabsConfig();
+    const source = config.tabs.find((tab) => tab.id === tabId);
+    if (!source || config.tabs.length >= libraryTabsMaxTabs) {
+      return;
+    }
+    const id = newLibraryTabId();
+    const rowIds = getLibraryTabsRows().map((row) => row.id);
+    updateLibraryTabsConfig((next) => {
+      next.tabs.push({ ...JSON.parse(JSON.stringify(source)), id, title: `${source.title} Copy`.slice(0, 60) });
+      const sourceRow = `${libraryTabsCustomPrefix}${tabId}`;
+      const at = rowIds.indexOf(sourceRow);
+      next.order = at >= 0
+        ? [...rowIds.slice(0, at + 1), `${libraryTabsCustomPrefix}${id}`, ...rowIds.slice(at + 1)]
+        : next.order;
+    }, { rerender: false });
+    state.libraryTabs.inputVersion += 1;
+    openLibraryTabsPage(`tab~${libraryTabsCustomPrefix}${id}`);
+  }
+
+  function deleteLibraryTab(tabId) {
+    const rowId = `${libraryTabsCustomPrefix}${tabId}`;
+    updateLibraryTabsConfig((config) => {
+      config.tabs = config.tabs.filter((tab) => tab.id !== tabId);
+      config.order = config.order.filter((id) => id !== rowId);
+      config.hidden = config.hidden.filter((id) => id !== rowId);
+    }, { rerender: false });
+    openLibraryTabsPage(null);
+  }
+
+  function updateLibraryTab(tabId, mutate, options) {
+    updateLibraryTabsConfig((config) => {
+      const tab = config.tabs.find((entry) => entry.id === tabId);
+      if (tab) {
+        mutate(tab);
+      }
+    }, options);
+  }
+
+  function updateLibraryTabFilter(tabId, index, mutate, options) {
+    updateLibraryTab(tabId, (tab) => {
+      if (tab.filters[index]) {
+        mutate(tab.filters[index]);
+      }
+    }, options);
+  }
+
+  function addLibraryTabFilter(tabId, type) {
+    const tab = getLibraryTabsConfig().tabs.find((entry) => entry.id === tabId);
+    if (!tab) {
+      return;
+    }
+    if (tab.filters.length >= libraryTabsMaxFilters) {
+      state.libraryTabs.error = `A tab can have up to ${libraryTabsMaxFilters} filters.`;
+      rerenderLibraryTabsPanel();
+      return;
+    }
+    const index = tab.filters.length;
+    updateLibraryTab(tabId, (entry) => {
+      entry.filters.push({ type, invert: false, ...libraryTabsFilterDefaults(type) });
+    }, { rerender: false });
+    state.libraryTabs.inputVersion += 1;
+    // Replace the picker so B goes back to the tab, not to the picker.
+    const route = { screen: "page", pluginId: libraryTabsPluginId, pageId: `filter~${tabId}~${index}` };
+    requestFreshEntryForRoute(route, 0, 0);
+    setRoute(route);
+  }
+
+  function removeLibraryTabFilter(tabId, index) {
+    updateLibraryTab(tabId, (tab) => {
+      tab.filters.splice(index, 1);
+    }, { rerender: false });
+    openLibraryTabsPage(`tab~${libraryTabsCustomPrefix}${tabId}`);
+  }
+
+  function resetLibraryTabsLayout() {
+    updateLibraryTabsConfig((config) => {
+      config.order = [];
+      config.hidden = [];
+    });
+  }
+
+  /** Live count from Steam (this window's opener is Steam's shared context). */
+  function getLibraryTabPreview(tab) {
+    const key = JSON.stringify(tab);
+    const cached = state.libraryTabs.previewCache;
+    if (cached?.key === key && Date.now() - cached.at < 3000) {
+      return cached.value;
+    }
+    let value = null;
+    try {
+      value = window.opener?.__tfsLibraryTabs?.preview?.(tab) || window.__tfsLibraryTabs?.preview?.(tab) || null;
+    } catch {
+      value = null;
+    }
+    state.libraryTabs.previewCache = { key, at: Date.now(), value };
+    return value;
+  }
+
+  function stepLibraryTabsValue(list, current, delta) {
+    const values = list.map((entry) => (Array.isArray(entry) ? entry[0] : entry));
+    let index = values.indexOf(current);
+    if (index < 0) {
+      // Nearest step for a value set elsewhere.
+      index = values.reduce((best, value, position) =>
+        Math.abs(Number(value) - Number(current)) < Math.abs(Number(values[best]) - Number(current)) ? position : best, 0);
+    }
+    const next = Math.max(0, Math.min(values.length - 1, index + delta));
+    return { value: values[next], index: next, last: values.length - 1 };
+  }
+
+  function libraryTabsOptionLabel(list, value, fallback = "") {
+    const entry = list.find((item) => item[0] === value);
+    return entry ? entry[1] : fallback;
+  }
+
+  function describeLibraryTabsFilter(filter) {
+    const known = getLibraryTabsKnown();
+    const not = filter.invert ? "Not: " : "";
+    const atLeast = filter.compare === "atMost" ? "at most" : "at least";
+    const within = filter.compare === "notWithin" ? "not in the last" : "in the last";
+    const text = (() => {
+      switch (filter.type) {
+        case "installed": return "Installed";
+        case "platform": return filter.platform === "non-steam" ? "Non-Steam shortcuts" : "Steam games";
+        case "store": return `OmniLibrary: ${known.stores.find((store) => store.id === filter.store)?.title || filter.store || "no store"}`;
+        case "collection": return `Collection: ${known.collections.find((entry) => entry.id === filter.collection)?.name || (filter.collection === "favorite" ? "Favorites" : filter.collection)}`;
+        case "title": return filter.text ? `Name contains "${filter.text}"` : "Name: type a word";
+        case "deck": return `Steam Deck: ${libraryTabsOptionLabel(libraryTabsDeckOptions, Number(filter.level), "Verified")}`;
+        case "feature": return libraryTabsOptionLabel(libraryTabsFeatureOptions, Number(filter.feature), `Feature ${filter.feature}`);
+        case "review": return `${filter.source === "metacritic" ? "Metacritic" : "Steam reviews"} ${atLeast} ${filter.score}%`;
+        case "playtime": return Number(filter.hours) === 0 && filter.compare === "atMost" ? "Never played" : `Played ${atLeast} ${filter.hours} h`;
+        case "lastPlayed": return `Played ${within} ${filter.days} days`;
+        case "purchased": return `Added ${within} ${filter.days} days`;
+        case "release": return filter.compare === "before" ? `Released before ${filter.year}` : `Released in ${filter.year} or later`;
+        case "size": return `${atLeast === "at most" ? "At most" : "At least"} ${filter.gb} GB on disk`;
+        case "demo": return "Demos";
+        case "comingSoon": return "Coming soon";
+        default: return filter.type;
+      }
+    })();
+    return `${not}${text}`;
+  }
+
+  function resolveLibraryTabsStatus() {
+    const ui = state.libraryTabs;
+    if (ui.saving || ui.saveTimer) {
+      return "Saving...";
+    }
+    if (ui.loading && !ui.config) {
+      return "Loading your tabs...";
+    }
+    return "";
+  }
+
+  function buildLibraryTabsModel(defaultModel, makers) {
+    const { makeToggleSlot, makeCommandSlot, makeNavigationSlot, makeInlineStepperSlot } = makers;
+    const ui = state.libraryTabs;
+    const route = state.route;
+    const base = {
+      ...defaultModel,
+      title: "Library Tabs",
+      status: resolveLibraryTabsStatus(),
+      error: ui.error,
+      autoFocusIndex: resolveAutoFocusIndex(route) ?? 0,
+    };
+    if (!ui.config) {
+      return {
+        ...base,
+        subtitle: ui.error ? "Not available" : "Loading",
+        slots: ui.error
+          ? [makeCommandSlot("Try Again", "Load your Library tabs again.", () => void loadLibraryTabsConfig(), { slotKey: "library-tabs-retry" })]
+          : [],
+      };
+    }
+
+    const config = getLibraryTabsConfig();
+    const known = getLibraryTabsKnown();
+    const rows = getLibraryTabsRows();
+    const [pageKind, pageArg, pageIndex] = route.screen === "page" ? String(route.pageId || "").split("~") : [""];
+    const sectionHeaders = [];
+    const slots = [];
+    const addSection = (title, copy, icon) =>
+      sectionHeaders.push(createSectionHeader(slots.length, title, copy, icon ? { icon } : {}));
+    const stepper = (title, copy, list, current, apply, slotKey, valueLabel) => {
+      const { index, last } = stepLibraryTabsValue(list, current, 0);
+      return makeInlineStepperSlot(
+        title,
+        copy,
+        () => apply(stepLibraryTabsValue(list, current, -1).value),
+        () => apply(stepLibraryTabsValue(list, current, 1).value),
+        { slotKey, value: valueLabel ?? String(current), leftDisabled: index <= 0, rightDisabled: index >= last },
+      );
+    };
+    const previewLines = (tab) => {
+      const preview = getLibraryTabPreview(tab);
+      if (!preview) {
+        return ["Open the Steam Library to see how many games match."];
+      }
+      return [
+        `${preview.count} matching ${preview.count === 1 ? "game" : "games"}`,
+        preview.sample?.length ? preview.sample.join(", ") : "",
+      ].filter(Boolean);
+    };
+
+    // ---- New tab ----------------------------------------------------------
+    if (pageKind === "new") {
+      addSection("Start Empty", "A tab with every game; add filters afterwards.", AddActionIcon);
+      slots.push(makeCommandSlot("Empty Tab", "Every game, no filters yet.", () => createLibraryTab(null), {
+        slotKey: "library-tabs-new-empty",
+        leadingIcon: AddActionIcon,
+      }));
+      addSection("Quick Tabs", "Ready-made filters you can change later.", TabHeroPluginIcon);
+      for (const preset of libraryTabsPresets) {
+        slots.push(makeCommandSlot(preset.title, preset.copy, () => createLibraryTab(preset), {
+          slotKey: `library-tabs-new-${preset.key}`,
+        }));
+      }
+      return { ...base, subtitle: "New Tab", sectionHeaders, slots };
+    }
+
+    // ---- Add filter -------------------------------------------------------
+    if (pageKind === "filters") {
+      const tab = config.tabs.find((entry) => entry.id === pageArg);
+      if (!tab) {
+        return { ...base, subtitle: "Tab not found", error: "This tab no longer exists.", slots: [] };
+      }
+      addSection("Filters", `Games in "${tab.title}" have to match ${tab.match === "any" ? "at least one filter" : "every filter"}.`, TabHeroPluginIcon);
+      for (const entry of libraryTabsFilterTypes) {
+        if (entry.type === "store" && !known.stores.length) {
+          continue;
+        }
+        slots.push(makeCommandSlot(entry.title, entry.copy, () => addLibraryTabFilter(tab.id, entry.type), {
+          slotKey: `library-tabs-add-${entry.type}`,
+        }));
+      }
+      return { ...base, subtitle: `Add Filter · ${tab.title}`, sectionHeaders, slots };
+    }
+
+    // ---- One filter -------------------------------------------------------
+    if (pageKind === "filter") {
+      const tab = config.tabs.find((entry) => entry.id === pageArg);
+      const index = Number(pageIndex);
+      const filter = tab?.filters?.[index];
+      if (!tab || !filter) {
+        return { ...base, subtitle: "Filter not found", error: "This filter no longer exists.", slots: [] };
+      }
+      const typeInfo = libraryTabsFilterTypes.find((entry) => entry.type === filter.type) || { title: filter.type, copy: "" };
+      const set = (key) => (value) => updateLibraryTabFilter(tab.id, index, (entry) => { entry[key] = value; });
+      const key = (name) => `library-tabs-filter-${name}`;
+      let editors = null;
+      addSection(typeInfo.title, typeInfo.copy, TabHeroPluginIcon);
+      switch (filter.type) {
+        case "platform":
+          slots.push(stepper("Platform", "Steam games or non-Steam shortcuts.", [["steam", "Steam"], ["non-steam", "Non-Steam"]], filter.platform, set("platform"), key("platform"), filter.platform === "non-steam" ? "Non-Steam" : "Steam"));
+          break;
+        case "store": {
+          const stores = known.stores.map((store) => [store.id, store.title]);
+          slots.push(stores.length
+            ? stepper("Store", "The OmniLibrary store.", stores, filter.store, set("store"), key("store"), libraryTabsOptionLabel(stores, filter.store, "Pick a store"))
+            : makeCommandSlot("No OmniLibrary Stores", "Turn on a store in OmniLibrary first.", () => {}, { slotKey: key("store"), disabled: true }));
+          break;
+        }
+        case "collection": {
+          const collections = known.collections.map((entry) => [entry.id, entry.name]);
+          if (!collections.some((entry) => entry[0] === "favorite")) {
+            collections.unshift(["favorite", "Favorites"]);
+          }
+          slots.push(stepper("Collection", "One of your Steam collections.", collections, filter.collection, set("collection"), key("collection"), libraryTabsOptionLabel(collections, filter.collection, filter.collection)));
+          break;
+        }
+        case "title":
+          editors = [{
+            label: "Name Contains",
+            help: "Part of the game name, upper or lower case does not matter. /text/ is a regular expression.",
+            value: filter.text || "",
+            inputKey: `library-tabs-filter-text-${tab.id}-${index}-${ui.inputVersion}`,
+            inputType: "text",
+            onInput: (value) => updateLibraryTabFilter(tab.id, index, (entry) => { entry.text = String(value || "").slice(0, 200); }, { rerender: false }),
+          }];
+          break;
+        case "deck":
+          slots.push(stepper("Compatibility", "Steam Deck compatibility rating.", libraryTabsDeckOptions, Number(filter.level), set("level"), key("deck"), libraryTabsOptionLabel(libraryTabsDeckOptions, Number(filter.level), "Verified")));
+          break;
+        case "feature":
+          slots.push(stepper("Feature", "A feature from the game's Steam store page.", libraryTabsFeatureOptions, Number(filter.feature), set("feature"), key("feature"), libraryTabsOptionLabel(libraryTabsFeatureOptions, Number(filter.feature), String(filter.feature))));
+          break;
+        case "review":
+          slots.push(
+            stepper("Source", "Steam user reviews or Metacritic.", [["steam", "Steam"], ["metacritic", "Metacritic"]], filter.source, set("source"), key("source"), filter.source === "metacritic" ? "Metacritic" : "Steam"),
+            stepper("Compare", "At least or at most the score.", [["atLeast", "At least"], ["atMost", "At most"]], filter.compare, set("compare"), key("compare"), filter.compare === "atMost" ? "At most" : "At least"),
+            stepper("Score", "Games without a score never match.", libraryTabsScoreSteps, Number(filter.score), set("score"), key("score"), `${filter.score}%`),
+          );
+          break;
+        case "playtime":
+          slots.push(
+            stepper("Compare", "At least or at most these hours.", [["atLeast", "At least"], ["atMost", "At most"]], filter.compare, set("compare"), key("compare"), filter.compare === "atMost" ? "At most" : "At least"),
+            stepper("Hours", "At most 0 hours means never played.", libraryTabsHourSteps, Number(filter.hours), set("hours"), key("hours"), `${filter.hours} h`),
+          );
+          break;
+        case "lastPlayed":
+        case "purchased":
+          slots.push(
+            stepper("When", filter.type === "lastPlayed" ? "Never played counts as not in the last days." : "When the game came into your library.", [["within", "In the last"], ["notWithin", "Not in the last"]], filter.compare, set("compare"), key("compare"), filter.compare === "notWithin" ? "Not in the last" : "In the last"),
+            stepper("Days", "Counted back from today.", libraryTabsDaySteps, Number(filter.days), set("days"), key("days"), `${filter.days} days`),
+          );
+          break;
+        case "release":
+          slots.push(
+            stepper("Compare", "In or after the year, or before it.", [["from", "In or after"], ["before", "Before"]], filter.compare, set("compare"), key("compare"), filter.compare === "before" ? "Before" : "In or after"),
+            stepper("Year", "Games without a date never match.", libraryTabsYearSteps, Number(filter.year), set("year"), key("year"), String(filter.year)),
+          );
+          break;
+        case "size":
+          slots.push(
+            stepper("Compare", "Only installed games have a size.", [["atLeast", "At least"], ["atMost", "At most"]], filter.compare, set("compare"), key("compare"), filter.compare === "atMost" ? "At most" : "At least"),
+            stepper("Size", "Installed size on disk.", libraryTabsGbSteps, Number(filter.gb), set("gb"), key("gb"), `${filter.gb} GB`),
+          );
+          break;
+        default:
+          break;
+      }
+      slots.push(makeToggleSlot(
+        "Exclude Matching Games",
+        "Turns the filter around: the tab shows the games that do not match.",
+        filter.invert === true,
+        () => updateLibraryTabFilter(tab.id, index, (entry) => { entry.invert = entry.invert !== true; }),
+        { slotKey: key("invert") },
+      ));
+      const removeArmed = isLibraryTabsArmed(`filter:${tab.id}:${index}`);
+      slots.push(makeCommandSlot(
+        removeArmed ? "Confirm Remove" : "Remove Filter",
+        removeArmed ? "Press A again to remove this filter." : "Take this filter off the tab.",
+        () => armOrRunLibraryTabs(`filter:${tab.id}:${index}`, () => removeLibraryTabFilter(tab.id, index)),
+        { slotKey: key("remove"), leadingIcon: DeleteActionIcon, rowClassName: removeArmed ? "is-danger" : "" },
+      ));
+      return {
+        ...base,
+        subtitle: `${tab.title} · ${typeInfo.title}`,
+        cards: [{ title: describeLibraryTabsFilter(filter), lines: previewLines(tab) }],
+        editors,
+        sectionHeaders,
+        slots,
+      };
+    }
+
+    // ---- One tab ----------------------------------------------------------
+    if (pageKind === "tab") {
+      const position = rows.findIndex((row) => row.id === pageArg);
+      const row = rows[position];
+      if (!row) {
+        return { ...base, subtitle: "Tab not found", error: "This tab is not in the Library row right now.", slots: [] };
+      }
+      const tab = row.tab;
+      addSection("In the Library", "Where the tab sits in the Library row.", TabHeroPluginIcon);
+      slots.push(
+        makeToggleSlot("Show in Library", row.hidden ? "Hidden. Its games stay in your other tabs." : "The tab is in the Library row.", !row.hidden, () => setLibraryTabHidden(row.id, !row.hidden), { slotKey: "library-tabs-visible" }),
+        makeInlineStepperSlot(
+          "Position",
+          "Left and right move the tab in the Library row.",
+          () => moveLibraryTab(row.id, -1, "library-tabs-position"),
+          () => moveLibraryTab(row.id, 1, "library-tabs-position"),
+          { slotKey: "library-tabs-position", value: `${position + 1} of ${rows.length}`, leftDisabled: position <= 0, rightDisabled: position >= rows.length - 1 },
+        ),
+      );
+      if (!tab) {
+        return {
+          ...base,
+          subtitle: row.title,
+          note: row.kind === "store" ? "OmniLibrary tabs come and go with their store; hide or move them here." : "Steam's own tabs can be hidden and moved.",
+          cards: [{ title: row.title, lines: [libraryTabsKindLabel(row.kind), Number.isFinite(row.count) ? `${row.count} games` : ""].filter(Boolean) }],
+          sectionHeaders,
+          slots,
+        };
+      }
+
+      slots.push(
+        stepper("Match", "Whether a game has to pass every filter or one of them.", [["all", "Every filter"], ["any", "Any filter"]], tab.match, (value) => updateLibraryTab(tab.id, (entry) => { entry.match = value; }), "library-tabs-match", tab.match === "any" ? "Any filter" : "Every filter"),
+        makeToggleSlot("Hide When Empty", "Leave the tab out while no game matches.", tab.autoHide === true, () => updateLibraryTab(tab.id, (entry) => { entry.autoHide = entry.autoHide !== true; }), { slotKey: "library-tabs-autohide" }),
+      );
+
+      addSection("Filters", tab.filters.length ? "Press A on a filter to change it." : "No filters: the tab shows every game it includes.", TabHeroPluginIcon);
+      tab.filters.forEach((filter, index) => {
+        const typeInfo = libraryTabsFilterTypes.find((entry) => entry.type === filter.type);
+        const slotIndex = slots.length;
+        slots.push(makeNavigationSlot(describeLibraryTabsFilter(filter), typeInfo?.title || filter.type, () => openLibraryTabsPage(`filter~${tab.id}~${index}`, slotIndex), {
+          slotKey: `library-tabs-filter-${tab.id}-${index}`,
+        }));
+      });
+      {
+        const slotIndex = slots.length;
+        slots.push(makeNavigationSlot("Add Filter", "Installed, collection, name, playtime and more.", () => openLibraryTabsPage(`filters~${tab.id}`, slotIndex), {
+          slotKey: "library-tabs-add-filter",
+          leadingIcon: AddActionIcon,
+          disabled: tab.filters.length >= libraryTabsMaxFilters,
+        }));
+      }
+
+      addSection("Include", "Which kinds of apps the tab starts from.", TabHeroPluginIcon);
+      for (const [includeKey, title, copy] of libraryTabsIncludeOptions) {
+        slots.push(makeToggleSlot(title, copy, tab.include?.[includeKey] === true, () => updateLibraryTab(tab.id, (entry) => {
+          entry.include = { ...(entry.include || {}), [includeKey]: entry.include?.[includeKey] !== true };
+          if (!["games", "software", "tools", "music", "videos"].some((name) => entry.include[name])) {
+            entry.include.games = true;
+          }
+        }), { slotKey: `library-tabs-include-${includeKey}` }));
+      }
+
+      addSection("Manage", "", SettingsPluginIcon);
+      const deleteArmed = isLibraryTabsArmed(`delete:${tab.id}`);
+      slots.push(
+        makeCommandSlot("Duplicate Tab", "A copy with the same filters, right after this one.", () => duplicateLibraryTab(tab.id), {
+          slotKey: "library-tabs-duplicate",
+          disabled: config.tabs.length >= libraryTabsMaxTabs,
+        }),
+        makeCommandSlot(
+          deleteArmed ? "Confirm Delete" : "Delete Tab",
+          deleteArmed ? "Press A again to delete this tab. Your games stay where they are." : "Remove this tab from the Library.",
+          () => armOrRunLibraryTabs(`delete:${tab.id}`, () => deleteLibraryTab(tab.id)),
+          { slotKey: "library-tabs-delete", leadingIcon: DeleteActionIcon, rowClassName: deleteArmed ? "is-danger" : "" },
+        ),
+      );
+
+      return {
+        ...base,
+        subtitle: tab.title,
+        cards: [{ title: tab.title, lines: previewLines(tab) }],
+        editors: [{
+          label: "Tab Name",
+          help: "The name in the Library row.",
+          value: tab.title,
+          inputKey: `library-tabs-name-${tab.id}-${ui.inputVersion}`,
+          inputType: "text",
+          onInput: (value) => updateLibraryTab(tab.id, (entry) => {
+            entry.title = String(value || "").slice(0, 60) || "New Tab";
+          }, { rerender: false }),
+        }],
+        sectionHeaders,
+        slots,
+      };
+    }
+
+    // ---- Main page --------------------------------------------------------
+    const visibleCount = rows.filter((row) => !row.hidden).length;
+    addSection(
+      "Tabs in the Library",
+      config.holdToMove !== false
+        ? "Left and right move a tab in the Library row. A opens it. In the Library, hold LB or RB to move the current tab."
+        : "Left and right move a tab in the Library row. A opens it.",
+      TabHeroPluginIcon,
+    );
+    rows.forEach((row, index) => {
+      const slotIndex = slots.length;
+      const details = [
+        libraryTabsKindLabel(row.kind),
+        row.tab ? `${row.tab.filters.length} ${row.tab.filters.length === 1 ? "filter" : "filters"}` : "",
+        Number.isFinite(row.count) ? `${row.count} games` : "",
+      ].filter(Boolean).join(" · ");
+      slots.push(makeInlineStepperSlot(
+        row.title,
+        details,
+        () => moveLibraryTab(row.id, -1, `library-tabs-row-${row.id}`),
+        () => moveLibraryTab(row.id, 1, `library-tabs-row-${row.id}`),
+        {
+          slotKey: `library-tabs-row-${row.id}`,
+          value: row.hidden ? "Hidden" : `${index + 1}`,
+          leftDisabled: index <= 0,
+          rightDisabled: index >= rows.length - 1,
+          onClick: () => openLibraryTabsPage(`tab~${row.id}`, slotIndex),
+        },
+      ));
+    });
+
+    slots.push(makeToggleSlot(
+      "Hold LB/RB to Move Tabs",
+      config.holdToMove !== false
+        ? "In the Library, hold a bumper to move the current tab. A short press still switches tabs."
+        : "Off. LB and RB only switch tabs in the Library.",
+      config.holdToMove !== false,
+      () => updateLibraryTabsConfig((next) => {
+        next.holdToMove = next.holdToMove === false;
+      }),
+      { slotKey: "library-tabs-hold-to-move" },
+    ));
+
+    addSection("Create", "Your own tabs are real Steam Library tabs.", AddActionIcon);
+    {
+      const slotIndex = slots.length;
+      slots.push(makeNavigationSlot("New Tab", "Start empty or from a quick tab.", () => openLibraryTabsPage("new", slotIndex), {
+        slotKey: "library-tabs-new",
+        leadingIcon: AddActionIcon,
+        disabled: config.tabs.length >= libraryTabsMaxTabs,
+      }));
+    }
+    const resetArmed = isLibraryTabsArmed("reset");
+    slots.push(makeCommandSlot(
+      resetArmed ? "Confirm Reset" : "Reset Order and Visibility",
+      resetArmed ? "Press A again: Steam's order, every tab shown. Your tabs stay." : "Back to Steam's order with every tab shown.",
+      () => armOrRunLibraryTabs("reset", resetLibraryTabsLayout),
+      { slotKey: "library-tabs-reset", leadingIcon: ResetActionIcon, rowClassName: resetArmed ? "is-danger" : "", disabled: !config.order.length && !config.hidden.length },
+    ));
+
+    return {
+      ...base,
+      subtitle: "Your tabs, Steam's tabs",
+      note: known.tabs.length
+        ? "Changes show in the Steam Library right away. Idea from TabMaster by Tormak."
+        : "Open the Steam Library once so TFS can list Steam's own tabs here.",
+      cards: [{
+        title: `${visibleCount} of ${rows.length} tabs shown`,
+        lines: [`${config.tabs.length} of your own`, config.hidden.length ? `${config.hidden.length} hidden` : ""].filter(Boolean),
+      }],
+      sectionHeaders,
+      slots,
+    };
+  }
+
+  // ---- eGPU (USB4 / Thunderbolt / OcuLink) --------------------------------
+
+  const egpuPreferenceOptions = [
+    ["auto", "Auto"],
+    ["egpu", "eGPU"],
+    ["igpu", "Built-in"],
+  ];
+
+  function rerenderEgpuPanel() {
+    if (isCurrentPluginRoute("egpu")) {
+      renderPanelDataRefresh();
+    }
+  }
+
+  function isEgpuBusy() {
+    return state.egpu.saving || state.egpu.snapshot?.busy === true;
+  }
+
+  async function requestEgpu(path, body, method = body === undefined ? "GET" : "POST") {
+    const response = await fetch(`${apiBase}${path}`, method === "GET"
+      ? { cache: "no-store" }
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body || {}),
+          cache: "no-store",
+        });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(payload?.message || `The eGPU request failed (${response.status}).`);
+    }
+    return payload && typeof payload === "object" ? payload : null;
+  }
+
+  async function loadEgpuState({ showLoading = true } = {}) {
+    if (state.egpu.loading) {
+      return;
+    }
+
+    state.egpu.loading = true;
+    if (showLoading) {
+      state.egpu.error = "";
+      rerenderEgpuPanel();
+    }
+    try {
+      state.egpu.snapshot = await requestEgpu("api/egpu/state");
+      state.egpu.error = "";
+    } catch (error) {
+      state.egpu.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.egpu.loading = false;
+      rerenderEgpuPanel();
+    }
+  }
+
+  async function loadEgpuChecks() {
+    if (state.egpu.checksLoading) {
+      return;
+    }
+
+    state.egpu.checksLoading = true;
+    state.egpu.error = "";
+    rerenderEgpuPanel();
+    try {
+      const payload = await requestEgpu("api/egpu/checks");
+      state.egpu.checks = Array.isArray(payload?.checks) ? payload.checks : [];
+      if (payload?.state) {
+        state.egpu.snapshot = payload.state;
+      }
+    } catch (error) {
+      state.egpu.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.egpu.checksLoading = false;
+      rerenderEgpuPanel();
+    }
+  }
+
+  // Actions answer with the re-read state. Disconnect and Connect may show a
+  // Windows admin prompt, so the page stays locked until the backend answers.
+  async function runEgpuAction(path, busyId, body) {
+    if (isEgpuBusy()) {
+      return;
+    }
+
+    state.egpu.saving = true;
+    state.egpu.busyId = busyId;
+    state.egpu.armedId = "";
+    state.egpu.error = "";
+    rerenderEgpuPanel();
+    try {
+      const payload = await requestEgpu(path, body, "POST");
+      if (Array.isArray(payload?.checks)) {
+        state.egpu.checks = payload.checks;
+        state.egpu.snapshot = payload.state || state.egpu.snapshot;
+      } else {
+        state.egpu.snapshot = payload;
+      }
+    } catch (error) {
+      state.egpu.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.egpu.saving = false;
+      state.egpu.busyId = "";
+      rerenderEgpuPanel();
+    }
+  }
+
+  /** First A arms a risky action for 4 s, the second A runs it. */
+  function armOrRunEgpuAction(armedId, run) {
+    if (state.egpu.armedId === armedId && Date.now() <= state.egpu.armedUntil) {
+      state.egpu.armedId = "";
+      run();
+      return;
+    }
+
+    state.egpu.armedId = armedId;
+    state.egpu.armedUntil = Date.now() + 4000;
+    rerenderEgpuPanel();
+    window.setTimeout(() => {
+      if (state.egpu.armedId === armedId && Date.now() > state.egpu.armedUntil) {
+        state.egpu.armedId = "";
+        rerenderEgpuPanel();
+      }
+    }, 4200);
+  }
+
+  function isEgpuArmed(armedId) {
+    return state.egpu.armedId === armedId && Date.now() <= state.egpu.armedUntil;
+  }
+
+  function setEgpuGamePreference(game, step) {
+    const index = egpuPreferenceOptions.findIndex(([value]) => value === (game?.preference || "auto"));
+    const next = egpuPreferenceOptions[Math.max(0, Math.min(egpuPreferenceOptions.length - 1, index + step))];
+    if (!game?.executablePath || !next || next[0] === game.preference) {
+      return;
+    }
+    void runEgpuAction("api/egpu/game-gpu", `game:${game.executablePath}`, {
+      executablePath: game.executablePath,
+      title: game.title || "",
+      preference: next[0],
+    });
+  }
+
+  function egpuPreferenceLabel(preference) {
+    return (egpuPreferenceOptions.find(([value]) => value === preference) || egpuPreferenceOptions[0])[1];
+  }
+
+  function toggleEgpuSetting(key) {
+    const settings = state.egpu.snapshot?.settings || {};
+    void runEgpuAction("api/egpu/settings", `setting:${key}`, { [key]: !settings[key] });
+  }
+
+  async function restartWindowsForEgpu() {
+    state.egpu.armedId = "";
+    state.egpu.saving = true;
+    state.egpu.busyId = "restart";
+    rerenderEgpuPanel();
+    try {
+      const response = await fetch(`${apiBase}api/power/restart-windows`, { method: "POST" });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(payload?.message || `Windows could not be restarted (${response.status}).`);
+      }
+    } catch (error) {
+      state.egpu.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      state.egpu.saving = false;
+      state.egpu.busyId = "";
+      rerenderEgpuPanel();
+    }
+  }
+
+  function resolveEgpuStatusText() {
+    const snapshot = state.egpu.snapshot;
+    if (snapshot?.busy) {
+      return snapshot.busyText || "Working...";
+    }
+    if (state.egpu.saving) {
+      return {
+        disconnect: "Disconnecting the eGPU... Windows may ask for admin rights.",
+        connect: "Connecting the eGPU...",
+        "switch-egpu": "Switching to the eGPU screen...",
+        "switch-internal": "Switching to the handheld screen...",
+        restart: "Restarting Windows...",
+      }[state.egpu.busyId] || "Saving...";
+    }
+    if (state.egpu.loading && !snapshot) {
+      return "Looking for an eGPU...";
+    }
+    if (state.egpu.checksLoading) {
+      return "Checking the setup...";
+    }
+    return snapshot?.message || "";
+  }
+
+  function describeStartupApp(entry) {
+    const source = entry.group === "store"
+      ? "Microsoft Store app"
+      : entry.group === "tasks"
+        ? "Sign-in task"
+        : entry.scope === "machine"
+          ? "All users"
+          : "This user";
+    return [
+      entry.publisher,
+      source,
+      entry.canChange !== true ? "Set by your organization" : "",
+      entry.needsAdmin === true ? "Asks for admin rights" : "",
+    ].filter(Boolean).join(" · ");
+  }
+
   function setExternalGameQuickAccessSnapshot(snapshot) {
     const wasActive = Boolean(state.externalGameQuickAccess.snapshot?.active);
     const wasReady = Boolean(state.externalGameQuickAccess.snapshot?.quickAccessReady);
@@ -22922,19 +24283,25 @@
     await sendStoreSyncRequest("api/store-sync/settings/toggle", { key }, { rerenderOnStart: false });
   }
 
+  // Mirrors SteamLoaderSettingsService.NormalizeStartupMode: older saved
+  // values of removed modes mean Console Mode.
+  function normalizeStartupMode(mode) {
+    return mode === "tray" || mode === "manual" ? mode : "console";
+  }
+
   async function setStartupMode(mode) {
-    const normalizedMode = mode === "tray" ? "tray" : "console";
+    const normalizedMode = normalizeStartupMode(mode);
     const snapshot = getGeneralSettingsSnapshot();
     if (snapshot) {
       // Mirrors SteamLoaderSettingsService.SetStartupMode: hiding is off by
       // default; only staying in Console Mode keeps the user's own choice.
-      const previousMode = snapshot.startupMode === "tray" ? "tray" : "console";
+      const previousMode = normalizeStartupMode(snapshot.startupMode);
       state.generalSettings.snapshot = {
         ...snapshot,
         startupMode: normalizedMode,
         hideWindowsShellInConsoleMode:
-          normalizedMode !== "tray" &&
-          previousMode !== "tray" &&
+          normalizedMode === "console" &&
+          previousMode === "console" &&
           snapshot.hideWindowsShellInConsoleMode === true,
         runOnWindowsSignIn: true,
       };
@@ -22970,6 +24337,42 @@
     }
 
     await sendGeneralSettingsRequest("api/settings/developer-debug", { value: enabled }, { rerenderOnStart: false });
+  }
+
+  // Optional Xbox full screen experience integration (TFS as Windows home
+  // app). No optimistic flip: turning it on can wait for one administrator
+  // prompt and the package registration, so the row shows "Saving" instead.
+  async function toggleXboxGamingHome() {
+    const gamingHome = getGeneralSettingsSnapshot()?.xboxGamingHome;
+    if (!gamingHome?.available) {
+      return;
+    }
+
+    await sendGeneralSettingsRequest("api/settings/xbox-gaming-home", { value: !gamingHome.registered });
+  }
+
+  async function openXboxGamingHomeWindowsSettings() {
+    await sendGeneralSettingsRequest("api/settings/xbox-gaming-home/windows-settings", null, { rerenderOnStart: false });
+  }
+
+  function describeXboxGamingHome(gamingHome) {
+    if (!gamingHome?.packageBundled && !gamingHome?.registered) {
+      return "This build does not include the home app package. Install the release build of Tools for Steam to use it.";
+    }
+
+    if (gamingHome.registered && gamingHome.selected) {
+      return gamingHome.startsAtSignIn
+        ? "Windows uses Tools for Steam as home app and opens the full screen experience at sign-in: the TFS splash appears, then Steam Big Picture."
+        : "Windows uses Tools for Steam as home app: the full screen experience shows the TFS splash, then Steam Big Picture.";
+    }
+
+    if (gamingHome.registered) {
+      return "Ready. Choose Tools for Steam as home app in Windows Settings to finish.";
+    }
+
+    return gamingHome.developerModeEnabled
+      ? "Lets Windows list Tools for Steam as home app of the Xbox full screen experience. You choose it in Windows Settings."
+      : "Lets Windows list Tools for Steam as home app of the Xbox full screen experience. Windows asks once for administrator approval to turn on Developer Mode, which the home app needs.";
   }
 
   async function toggleGameBarControllerAutomation() {
@@ -25031,6 +26434,17 @@
     }
   }
 
+  async function saveUnifyStoreAutoUpdate(storeId, enabled) {
+    const succeeded = await sendStoreSyncRequest(
+      "api/unifystore/stores/auto-update",
+      { storeId, enabled: enabled === true },
+      { rerenderOnStart: false },
+    );
+    if (succeeded) {
+      notifyOmniLibraryStoreStateChanged();
+    }
+  }
+
   async function saveGenericDownloadOptions(storeId) {
     const store = getUnifySteamStore(storeId);
     const dirty =
@@ -26143,6 +27557,238 @@
       };
     }
 
+
+    if (state.route.pluginId === libraryTabsPluginId && (state.route.screen === "plugin" || state.route.screen === "page")) {
+      return buildLibraryTabsModel(defaultModel, {
+        makeToggleSlot,
+        makeCommandSlot,
+        makeNavigationSlot,
+        makeInlineStepperSlot,
+      });
+    }
+
+    if (state.route.screen === "plugin" && state.route.pluginId === "egpu") {
+      const snapshot = state.egpu.snapshot;
+      const egpu = snapshot?.egpu || null;
+      const busy = isEgpuBusy() || (state.egpu.loading && !snapshot);
+      const egpuState = egpu?.state || "not-connected";
+      const connected = egpuState === "connected";
+      const monitor = egpu?.monitor || null;
+      const onEgpu = Boolean(egpu?.gamesOnEgpu) || snapshot?.displayMode === "egpu";
+      const game = snapshot?.game || null;
+      const otherGames = (Array.isArray(snapshot?.games) ? snapshot.games : [])
+        .filter((entry) => entry.executablePath !== game?.executablePath);
+      const settings = snapshot?.settings || {};
+      const sectionHeaders = [];
+      const slots = [];
+      const addSection = (title, copy, icon) =>
+        sectionHeaders.push(createSectionHeader(slots.length, title, copy, icon ? { icon } : {}));
+      const describePreference = (preference) =>
+        preference === "egpu"
+          ? "Always the eGPU. Without its monitor the picture comes back to the handheld."
+          : preference === "igpu"
+            ? "Always the built-in GPU, for example to save power."
+            : "Windows decides: the GPU that drives the main screen.";
+      const makeGameSlot = (entry, keyPrefix) => {
+        const index = egpuPreferenceOptions.findIndex(([value]) => value === (entry.preference || "auto"));
+        return makeInlineStepperSlot(
+          entry.title || "Game",
+          `${describePreference(entry.preference)} Applies from the next start.`,
+          () => setEgpuGamePreference(entry, -1),
+          () => setEgpuGamePreference(entry, 1),
+          {
+            slotKey: `${keyPrefix}-${entry.executablePath}`,
+            value: egpuPreferenceLabel(entry.preference),
+            disabled: busy,
+            leftDisabled: index <= 0,
+            rightDisabled: index >= egpuPreferenceOptions.length - 1,
+          },
+        );
+      };
+
+      addSection("Screen & Connection", "Switch screens and plug the eGPU in or out safely.", EgpuPluginIcon);
+      if (connected && monitor?.connected) {
+        slots.push(makeCommandSlot(
+          onEgpu ? "Switch to Handheld Screen" : "Switch to eGPU",
+          onEgpu
+            ? "Show the picture on the handheld again. Games then start on the built-in GPU."
+            : `Show the picture on ${monitor.name || "the eGPU monitor"} and start games on the eGPU.`,
+          () => void runEgpuAction(
+            `api/egpu/switch?target=${onEgpu ? "internal" : "egpu"}`,
+            onEgpu ? "switch-internal" : "switch-egpu",
+          ),
+          { slotKey: "egpu-switch", disabled: busy },
+        ));
+      }
+      if (egpuState === "error" || egpuState === "restart") {
+        const armed = isEgpuArmed("restart");
+        slots.push(makeCommandSlot(
+          armed ? "Confirm Restart Windows" : "Restart Windows",
+          armed ? "Press A again to restart Windows now." : "The eGPU only works again after a fresh start of Windows.",
+          () => armOrRunEgpuAction("restart", () => void restartWindowsForEgpu()),
+          { slotKey: "egpu-restart", disabled: busy, rowClassName: armed ? "is-danger" : "" },
+        ));
+      }
+      if (egpu && (connected || egpuState === "error" || egpuState === "no-driver")) {
+        const armed = isEgpuArmed("disconnect");
+        slots.push(makeCommandSlot(
+          armed ? "Confirm Disconnect" : "Disconnect Safely",
+          armed
+            ? "Press A again to switch the eGPU off. Close games running on it first."
+            : "Use this before you pull the cable: the picture moves to the handheld and Windows lets go of the eGPU. Windows may ask for admin rights.",
+          () => armOrRunEgpuAction("disconnect", () => void runEgpuAction("api/egpu/disconnect", "disconnect")),
+          { slotKey: "egpu-disconnect", disabled: busy, rowClassName: armed ? "is-danger" : "" },
+        ));
+      }
+      if (!egpu || egpuState === "not-connected" || egpuState === "disabled") {
+        slots.push(makeCommandSlot(
+          "Connect",
+          egpuState === "disabled"
+            ? "Switch the eGPU back on without unplugging it. Windows may ask for admin rights."
+            : "Plug in the eGPU and switch the dock on first, then press A to look for it.",
+          () => void runEgpuAction("api/egpu/connect", "connect"),
+          { slotKey: "egpu-connect", disabled: busy },
+        ));
+      }
+
+      if (game) {
+        addSection("Current Game", "Choose which GPU this game uses. Windows saves it in its graphics settings.", ProcessesPluginIcon);
+        slots.push(makeGameSlot(game, "egpu-current-game"));
+      }
+
+      if (otherGames.length) {
+        addSection("Games With Their Own GPU", "Games you gave a fixed GPU. Set one back to Auto to remove it.", AppStartPluginIcon);
+        slots.push(...otherGames.map((entry) => makeGameSlot(entry, "egpu-game")));
+      }
+
+      addSection("Automatic", "What TFS does when the eGPU arrives or leaves.", SettingsPluginIcon);
+      slots.push(
+        makeSettingToggleSlot(
+          "egpu",
+          "autoSwitch",
+          "Switch Screens When Plugged In",
+          "When an eGPU with a monitor arrives, show the picture there so games start on the eGPU.",
+          settings.autoSwitch !== false,
+          () => toggleEgpuSetting("autoSwitch"),
+          { disabled: busy },
+        ),
+        makeSettingToggleSlot(
+          "egpu",
+          "autoReturn",
+          "Back to Handheld When Unplugged",
+          "If no screen is left after the eGPU leaves, turn the handheld screen back on.",
+          settings.autoReturn !== false,
+          () => toggleEgpuSetting("autoReturn"),
+          { disabled: busy },
+        ),
+        makeNavigationSlot("Check Setup", "Port, driver, PCIe link, monitor and power saving", () => {
+          const targetRoute = { screen: "page", pluginId: "egpu", pageId: "checks" };
+          rememberCurrentRouteIndex(slots.length - 1);
+          requestFreshEntryForRoute(targetRoute, 0, 0);
+          setRoute(targetRoute);
+        }, { slotKey: "egpu-checks" }),
+      );
+
+      const statusLines = egpu
+        ? [
+            `${egpu.stateText} · ${egpu.interfaceText}${egpu.dock ? ` · ${egpu.dock}` : ""}`,
+            egpu.linkText ? `${egpu.linkText}${egpu.linkDetail ? ` (${egpu.linkDetail})` : ""}` : "",
+            monitor?.connected
+              ? `Monitor: ${monitor.name || "connected"}${monitor.active ? "" : " (screen off)"}`
+              : connected
+                ? "Monitor: none. Plug it into the graphics card."
+                : "",
+            connected
+              ? `Games start on: ${onEgpu ? "eGPU" : `built-in GPU${snapshot?.builtInGpu ? ` (${snapshot.builtInGpu})` : ""}`}`
+              : "",
+          ]
+        : [
+            snapshot?.portText
+              ? `${snapshot.portText} ready. Plug in the eGPU and switch the dock on.`
+              : "Plug in an eGPU over USB4, Thunderbolt or OcuLink.",
+          ];
+
+      return {
+        ...defaultModel,
+        title: "eGPU",
+        subtitle: egpu ? egpu.name : "External graphics",
+        status: resolveEgpuStatusText(),
+        error: state.egpu.error,
+        note: "Games start on the GPU that drives the main screen. Restart Steam once after switching if Big Picture itself should also run on the eGPU.",
+        autoFocusIndex: resolveAutoFocusIndex(state.route) ?? 0,
+        cards: [
+          {
+            title: egpu ? egpu.name : state.egpu.loading && !snapshot ? "Looking for an eGPU..." : "No eGPU found",
+            lines: statusLines.filter(Boolean),
+          },
+        ],
+        sectionHeaders,
+        slots,
+      };
+    }
+
+    if (state.route.screen === "page" && state.route.pluginId === "egpu" && state.route.pageId === "checks") {
+      const checks = Array.isArray(state.egpu.checks) ? state.egpu.checks : [];
+      const busy = isEgpuBusy() || state.egpu.checksLoading;
+      const statusMark = { ok: "✓", warn: "!", fail: "✕", info: "i" };
+      const statusBadge = { ok: "OK", warn: "Check", fail: "Problem", info: "Info" };
+      const problems = checks.filter((check) => check.status === "fail" || check.status === "warn").length;
+
+      return {
+        ...defaultModel,
+        title: "eGPU",
+        subtitle: "Check Setup",
+        status: resolveEgpuStatusText(),
+        error: state.egpu.error,
+        note: "Rows with a button fix the problem when you press A.",
+        autoFocusIndex: resolveAutoFocusIndex(state.route) ?? 0,
+        cards: checks.length
+          ? [{
+              title: problems ? `${problems} thing${problems === 1 ? "" : "s"} to look at` : "Everything looks good",
+              lines: [state.egpu.snapshot?.egpu?.name || "No eGPU connected"],
+            }]
+          : [],
+        sectionHeaders: checks.length
+          ? [createSectionHeader(0, "Checks", "Port, eGPU, driver, link, monitor and power saving.", { icon: EgpuPluginIcon })]
+          : [],
+        slots: [
+          ...checks.map((check) => {
+            const mark = statusMark[check.status] || "i";
+            if (!check.fixId) {
+              return makeCommandSlot(`${mark}  ${check.title}`, check.detail, () => {}, {
+                slotKey: `egpu-check-${check.id}`,
+                badge: statusBadge[check.status] || "",
+                trailing: "none",
+              });
+            }
+
+            const armId = `fix:${check.fixId}`;
+            const armed = check.fixId === "reboot" && isEgpuArmed("restart");
+            return makeCommandSlot(
+              `${mark}  ${check.title}`,
+              armed ? "Press A again to restart Windows now." : check.detail,
+              () => {
+                if (check.fixId === "reboot") {
+                  armOrRunEgpuAction("restart", () => void restartWindowsForEgpu());
+                  return;
+                }
+                void runEgpuAction(`api/egpu/fix?id=${encodeURIComponent(check.fixId)}`, armId);
+              },
+              {
+                slotKey: `egpu-check-${check.id}`,
+                badge: check.fixLabel || "Fix",
+                disabled: busy,
+                rowClassName: armed ? "is-danger" : "",
+              },
+            );
+          }),
+          makeCommandSlot("Run Checks Again", "Look at everything once more.", () => void loadEgpuChecks(), {
+            slotKey: "egpu-checks-rerun",
+            disabled: busy,
+          }),
+        ],
+      };
+    }
 
     if (state.route.screen === "plugin" && state.route.pluginId === "power") {
       return {
@@ -29179,6 +30825,118 @@
       };
     }
 
+    if (isStartupAppsRoute()) {
+      const snapshot = state.startupApps.snapshot;
+      const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
+      const busy = isStartupAppsBusy();
+      const enabledEntries = entries.filter((entry) => entry.enabled === true && entry.canChange === true);
+      const needsAdminForAll = enabledEntries.some((entry) => entry.needsAdmin === true);
+      const groups = [
+        { id: "apps", title: "Apps", copy: "Registry and Startup folder entries, as in Task Manager." },
+        { id: "store", title: "Microsoft Store Apps", copy: "Startup tasks of installed Store apps." },
+        { id: "tasks", title: "Sign-in Tasks", copy: "Scheduled tasks of other apps that run when you sign in." },
+      ];
+      // slotKey must stay stable across refreshes and safe inside selectors.
+      const startupSlotKey = (id) => {
+        let hash = 0;
+        for (let index = 0; index < id.length; index += 1) {
+          hash = (hash * 31 + id.charCodeAt(index)) | 0;
+        }
+        return `startup-app-${id.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}-${(hash >>> 0).toString(36)}`;
+      };
+      const sectionHeaders = [
+        createSectionHeader(0, "All Apps", "Stop every listed app from starting with Windows.", {
+          icon: SettingsPluginIcon,
+        }),
+      ];
+      const entrySlots = [];
+      for (const group of groups) {
+        const groupEntries = entries.filter((entry) => entry.group === group.id);
+        if (!groupEntries.length) {
+          continue;
+        }
+        sectionHeaders.push(
+          createSectionHeader(1 + entrySlots.length, group.title, group.copy, {
+            icon: group.id === "tasks" ? RefreshActionIcon : LaunchActionIcon,
+          }),
+        );
+        for (const entry of groupEntries) {
+          entrySlots.push(
+            makeSettingToggleSlot(
+              "startup-apps",
+              entry.id,
+              entry.name || "Startup app",
+              describeStartupApp(entry),
+              entry.enabled === true,
+              () => setStartupAppEnabled(entry, entry.enabled !== true),
+              {
+                slotKey: startupSlotKey(entry.id),
+                disabled: busy || entry.canChange !== true,
+              },
+            ),
+          );
+        }
+      }
+      sectionHeaders.push(
+        createSectionHeader(1 + entrySlots.length, "Maintenance", "Read the startup list from Windows again.", {
+          icon: RefreshActionIcon,
+        }),
+      );
+
+      return {
+        ...defaultModel,
+        title: "Settings",
+        subtitle: "Startup Apps",
+        status: state.startupApps.loading && !snapshot
+          ? "Reading Windows startup apps..."
+          : state.startupApps.saving
+            ? state.startupApps.busyId === "all"
+              ? "Switching off startup apps..."
+              : "Saving..."
+            : snapshot
+              ? `${snapshot.enabledCount} of ${snapshot.totalCount} apps start with Windows.`
+              : "",
+        error: state.startupApps.error,
+        note: "Switched-off apps stay installed and can be switched on again here or in Task Manager. Changes apply from the next sign-in. Tools for Steam and Steam always start and are not listed.",
+        cards: snapshot && entries.length === 0
+          ? [{ title: "No Startup Apps", lines: ["Windows starts no other apps when you sign in."] }]
+          : [],
+        sectionHeaders,
+        slots: [
+          makeCommandSlot(
+            "Switch Off All Startup Apps",
+            enabledEntries.length === 0
+              ? "No listed app starts with Windows right now."
+              : needsAdminForAll
+                ? "Windows asks once for admin rights because some apps start for all users."
+                : "Every listed app stops starting with Windows. Switch single apps back on below.",
+            () => disableAllStartupApps(),
+            {
+              slotKey: "startup-apps-disable-all",
+              badge: busy && state.startupApps.busyId === "all"
+                ? "Working"
+                : enabledEntries.length > 0
+                  ? `${enabledEntries.length} on`
+                  : "",
+              disabled: busy || enabledEntries.length === 0,
+              leadingIcon: SettingsPluginIcon,
+            },
+          ),
+          ...entrySlots,
+          makeCommandSlot(
+            "Refresh Startup Apps",
+            "Read Registry, Startup folders, Store apps and sign-in tasks again.",
+            () => void loadStartupAppsState(),
+            {
+              slotKey: "startup-apps-refresh",
+              disabled: busy,
+              leadingIcon: RefreshActionIcon,
+            },
+          ),
+        ],
+      };
+    }
+
     if (
       state.route.screen === "page" &&
       state.route.pluginId === "settings" &&
@@ -29759,10 +31517,47 @@
       state.route.pageId === "general"
     ) {
       const settings = getGeneralSettingsSnapshot();
-      // Only Console Mode and eTray exist; older saved values mean Console Mode.
-      const startupMode = settings?.startupMode === "tray" ? "tray" : "console";
+      // Console Mode, eTray and Manual; older saved values mean Console Mode.
+      const startupMode = normalizeStartupMode(settings?.startupMode);
       const shellHideAvailable = startupMode === "console";
-      const startupModeSlotCount = 2;
+      const startupModeSlotCount = 3;
+      const behaviorSlotCount = 3;
+      // Offered only where Windows has the Xbox full screen experience.
+      const gamingHome = settings?.xboxGamingHome;
+      const gamingHomeAvailable = gamingHome?.available === true;
+      const gamingHomeRegistered = gamingHome?.registered === true;
+      const gamingHomeSlots = gamingHomeAvailable
+        ? [
+            makeSettingToggleSlot(
+              "tfs",
+              "xbox-gaming-home",
+              "Use as Home App in the Xbox Full Screen Experience",
+              describeXboxGamingHome(gamingHome),
+              gamingHomeRegistered,
+              () => void toggleXboxGamingHome(),
+              {
+                slotKey: "settings-xbox-gaming-home",
+                disabled:
+                  isGeneralSettingsUnavailable() ||
+                  state.generalSettings.saving ||
+                  (!gamingHome.packageBundled && !gamingHomeRegistered),
+              },
+            ),
+            makeCommandSlot(
+              "Choose Home App in Windows Settings",
+              gamingHome.selected
+                ? "Tools for Steam is the selected home app. Windows Settings > Gaming > Full screen experience."
+                : "Opens Windows Settings > Gaming > Full screen experience, where you pick Tools for Steam as home app.",
+              () => void openXboxGamingHomeWindowsSettings(),
+              {
+                slotKey: "settings-xbox-gaming-home-windows-settings",
+                disabled: isGeneralSettingsUnavailable() || !gamingHomeRegistered,
+                badge: gamingHome.selected ? "Selected" : "",
+                trailing: "chevron",
+              },
+            ),
+          ]
+        : [];
 
       return {
         ...defaultModel,
@@ -29779,7 +31574,9 @@
                 title: "Conflict: Windows Xbox full screen experience is on",
                 lines: [
                   "The Windows Xbox full screen experience and the Tools for Steam console start both take over the screen at sign-in. They cannot work together.",
-                  "Turn it off in Windows Settings > Gaming > Full screen experience, or choose eTray below.",
+                  gamingHomeAvailable
+                    ? "Turn it off in Windows Settings > Gaming > Full screen experience, choose eTray below, or use Tools for Steam as its home app (bottom of this page)."
+                    : "Turn it off in Windows Settings > Gaming > Full screen experience, or choose eTray below.",
                 ],
               },
             ]
@@ -29791,6 +31588,16 @@
           createSectionHeader(startupModeSlotCount, "Behavior", "Fine-tune the console start and debug visibility.", {
             icon: DesktopActionIcon,
           }),
+          ...(gamingHomeAvailable
+            ? [
+                createSectionHeader(
+                  startupModeSlotCount + behaviorSlotCount,
+                  "Xbox Full Screen Experience",
+                  "Optional: start Tools for Steam and Steam Big Picture from Windows' full screen experience.",
+                  { icon: LaunchActionIcon },
+                ),
+              ]
+            : []),
         ],
         slots: [
           makeChoiceSlot(
@@ -29815,6 +31622,18 @@
               badge: startupMode === "tray" ? "Current" : "",
               trailing: startupMode === "tray" ? "none" : "chevron",
               leadingIcon: SteamLoaderIcon,
+            },
+          ),
+          makeChoiceSlot(
+            "Manual",
+            "Windows never starts Tools for Steam and there is no tray icon. Start it yourself when you want it; it ends when you close Steam.",
+            () => setStartupMode("manual"),
+            {
+              disabled: isGeneralSettingsUnavailable() || startupMode === "manual",
+              selected: startupMode === "manual",
+              badge: startupMode === "manual" ? "Current" : "",
+              trailing: startupMode === "manual" ? "none" : "chevron",
+              leadingIcon: DesktopActionIcon,
             },
           ),
           makeSettingToggleSlot(
@@ -29850,6 +31669,7 @@
               disabled: isGeneralSettingsUnavailable(),
             },
           ),
+          ...gamingHomeSlots,
         ],
       };
     }
@@ -32863,6 +34683,24 @@
                       leadingIcon: RefreshActionIcon,
                     },
                   ),
+                  ...(storeId === "epic-games" || storeId === "gog-galaxy"
+                    ? [
+                        makeSettingToggleSlot(
+                          `omnilibrary-${storeId}`,
+                          "auto-update",
+                          "Update Games Automatically",
+                          store?.autoUpdateGames === true
+                            ? `Installed ${title} games update on their own, one at a time and never while you play.`
+                            : `Updates wait until you select Update on the game page.`,
+                          store?.autoUpdateGames === true,
+                          () => saveUnifyStoreAutoUpdate(storeId, store?.autoUpdateGames !== true),
+                          {
+                            slotKey: `unifystore-${storeId}-auto-update`,
+                            disabled: isStoreSyncBusy(),
+                          },
+                        ),
+                      ]
+                    : []),
                   ...(storeId === "gog-galaxy"
                     ? [
                         makeSettingToggleSlot(
@@ -34198,6 +36036,18 @@
       void loadHltbState();
     }
 
+    if (route.pluginId === libraryTabsPluginId && (route.screen === "plugin" || !state.libraryTabs.config)) {
+      void loadLibraryTabsConfig();
+    }
+
+    if (route.pluginId === "egpu") {
+      if (route.screen === "page" && route.pageId === "checks") {
+        void loadEgpuChecks();
+      } else {
+        void loadEgpuState({ showLoading: !state.egpu.snapshot });
+      }
+    }
+
     if (
       route.pluginId === "discord" &&
       !state.discord.loading &&
@@ -34334,6 +36184,15 @@
       void loadBluetoothDeviceState({ refresh: true });
     }
 
+    // Re-read on every entry: Task Manager or an installer may have changed it.
+    if (
+      isStartupAppsRoute(route) &&
+      (enteringSettingsPage || (!state.startupApps.snapshot && !state.startupApps.error)) &&
+      !isStartupAppsBusy()
+    ) {
+      void loadStartupAppsState();
+    }
+
     if (
       route.screen !== "page" ||
       route.pluginId !== "settings" ||
@@ -34375,6 +36234,7 @@
     updateSmartHomePolling();
     updateUpdatesPolling();
     updateBluetoothPolling();
+    updateEgpuPolling();
     updateHomeReorderInputCapture();
 
     refreshQuickAccessPanel();
@@ -35210,6 +37070,7 @@
     updateSmartHomePolling();
     updateUpdatesPolling();
     updateBluetoothPolling();
+    updateEgpuPolling();
   }
 
   function isUpdatesVisibleRoute() {
@@ -35687,6 +37548,24 @@
         void loadSmartHomeState({ force: false, showLoading: false });
       }
     }, 6000);
+  }
+
+  // The eGPU page follows plug-in, unplug and screen changes every 2 s while open.
+  function updateEgpuPolling() {
+    if (window.__steamToolsEgpuPollTimer) {
+      window.clearInterval(window.__steamToolsEgpuPollTimer);
+      window.__steamToolsEgpuPollTimer = null;
+    }
+
+    if (!state.panelVisible || state.route?.screen !== "plugin" || state.route?.pluginId !== "egpu") {
+      return;
+    }
+
+    window.__steamToolsEgpuPollTimer = window.setInterval(() => {
+      if (!state.egpu.saving && !state.egpu.loading) {
+        void loadEgpuState({ showLoading: false });
+      }
+    }, 2000);
   }
 
   function updateBluetoothPolling() {

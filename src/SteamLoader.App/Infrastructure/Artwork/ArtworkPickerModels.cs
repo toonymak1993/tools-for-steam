@@ -34,4 +34,6 @@ public sealed record ArtworkPickerGame(
     bool SteamGridDbVerified,
     string SteamGridDbMatch,
     bool SteamGridDbKeyConfigured,
-    IReadOnlyDictionary<string, IReadOnlyList<ArtworkPickerAsset>> Official);
+    IReadOnlyDictionary<string, IReadOnlyList<ArtworkPickerAsset>> Official,
+    IReadOnlyDictionary<string, IReadOnlyList<ArtworkPickerAsset>>? Store = null,
+    string StoreName = "");

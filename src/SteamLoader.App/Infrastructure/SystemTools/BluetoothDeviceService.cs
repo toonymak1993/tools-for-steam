@@ -25,6 +25,7 @@ public sealed class BluetoothDeviceService : IDisposable
     private bool _radioStateKnown;
     private bool _scanning;
     private string _pairingDeviceId = string.Empty;
+    private string _pairingPin = string.Empty;
     private string _statusText = "Open Bluetooth to load paired devices.";
     private DateTimeOffset? _scanEndsAt;
     private bool _disposed;
@@ -170,7 +171,7 @@ public sealed class BluetoothDeviceService : IDisposable
 
         try
         {
-            var result = await device.Pairing.PairAsync().AsTask(cancellationToken);
+            var result = await PairWithoutWindowsDialogAsync(device, cancellationToken);
             if (result.Status is not DevicePairingResultStatus.Paired and
                 not DevicePairingResultStatus.AlreadyPaired)
             {
@@ -189,12 +190,134 @@ public sealed class BluetoothDeviceService : IDisposable
             lock (_gate)
             {
                 _pairingDeviceId = string.Empty;
+                _pairingPin = string.Empty;
                 if (_statusText.StartsWith("Pairing ", StringComparison.Ordinal))
                 {
                     _statusText = ResolveStatusTextLocked();
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Pairs through TFS instead of Windows' own pairing dialog, which opens behind Big Picture
+    /// and cannot be reached with a controller. "Confirm" and "do the PINs match" requests are
+    /// accepted (the user started pairing this device from the list); a PIN the device must show
+    /// or the user must type on the device is published in the snapshot so the panel can show it.
+    /// Devices that need a PIN typed on the PC fall back to Windows' basic pairing.
+    /// </summary>
+    private async Task<DevicePairingResult> PairWithoutWindowsDialogAsync(DeviceInformation device, CancellationToken cancellationToken)
+    {
+        var custom = device.Pairing.Custom;
+        void OnPairingRequested(DeviceInformationCustomPairing sender, DevicePairingRequestedEventArgs args)
+        {
+            switch (args.PairingKind)
+            {
+                case DevicePairingKinds.ConfirmOnly:
+                    args.Accept();
+                    break;
+                case DevicePairingKinds.ConfirmPinMatch:
+                case DevicePairingKinds.DisplayPin:
+                    lock (_gate)
+                    {
+                        _pairingPin = args.Pin ?? string.Empty;
+                    }
+
+                    args.Accept();
+                    break;
+            }
+        }
+
+        custom.PairingRequested += OnPairingRequested;
+        try
+        {
+            var result = await custom.PairAsync(
+                    DevicePairingKinds.ConfirmOnly | DevicePairingKinds.ConfirmPinMatch | DevicePairingKinds.DisplayPin,
+                    DevicePairingProtectionLevel.Default)
+                .AsTask(cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(45), cancellationToken);
+            if (result.Status is DevicePairingResultStatus.PairingCanceled or
+                DevicePairingResultStatus.RequiredHandlerNotRegistered)
+            {
+                return await device.Pairing.PairAsync().AsTask(cancellationToken);
+            }
+
+            return result;
+        }
+        finally
+        {
+            custom.PairingRequested -= OnPairingRequested;
+        }
+    }
+
+    public async Task<BluetoothDeviceSnapshot> UnpairAsync(string deviceId, CancellationToken cancellationToken)
+    {
+        DeviceInformation device;
+        string name;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (string.IsNullOrWhiteSpace(deviceId) || !_devices.TryGetValue(deviceId, out var entry))
+            {
+                throw new InvalidOperationException("This Bluetooth device is no longer available.");
+            }
+
+            device = entry.Device;
+            name = entry.Name;
+        }
+
+        var result = await device.Pairing.UnpairAsync().AsTask(cancellationToken);
+        if (result.Status is not DeviceUnpairingResultStatus.Unpaired and not DeviceUnpairingResultStatus.AlreadyUnpaired)
+        {
+            throw new InvalidOperationException($"{name} could not be removed ({result.Status}).");
+        }
+
+        lock (_gate)
+        {
+            _devices.Remove(deviceId);
+        }
+
+        await RefreshAsync(cancellationToken);
+        lock (_gate)
+        {
+            _statusText = $"{name} was removed.";
+            return CreateSnapshotLocked();
+        }
+    }
+
+    public async Task<BluetoothDeviceSnapshot> SetEnabledAsync(bool enabled, CancellationToken cancellationToken)
+    {
+        var radios = await Radio.GetRadiosAsync().AsTask(cancellationToken);
+        var bluetoothRadios = radios.Where(radio => radio.Kind == RadioKind.Bluetooth).ToArray();
+        if (bluetoothRadios.Length == 0)
+        {
+            throw new InvalidOperationException("No Bluetooth adapter was detected.");
+        }
+
+        if (await Radio.RequestAccessAsync().AsTask(cancellationToken) != RadioAccessStatus.Allowed)
+        {
+            throw new InvalidOperationException("Windows does not allow Tools for Steam to switch Bluetooth.");
+        }
+
+        foreach (var radio in bluetoothRadios)
+        {
+            var result = await radio.SetStateAsync(enabled ? RadioState.On : RadioState.Off).AsTask(cancellationToken);
+            if (result != RadioAccessStatus.Allowed)
+            {
+                throw new InvalidOperationException($"Windows refused to switch Bluetooth ({result}).");
+            }
+        }
+
+        if (!enabled)
+        {
+            lock (_gate)
+            {
+                _scanCancellation?.Cancel();
+                StopWatchersLocked();
+            }
+        }
+
+        return await RefreshAsync(cancellationToken);
     }
 
     public BluetoothDeviceSnapshot OpenSettings()
@@ -414,7 +537,10 @@ public sealed class BluetoothDeviceService : IDisposable
             PairingDeviceId: _pairingDeviceId,
             ScanEndsAt: _scanEndsAt,
             Devices: items,
-            StatusText: _statusText);
+            StatusText: _statusText)
+        {
+            PairingPin = _pairingPin
+        };
     }
 
     private string ResolveStatusTextLocked()
@@ -508,7 +634,11 @@ public sealed record BluetoothDeviceSnapshot(
     string PairingDeviceId,
     DateTimeOffset? ScanEndsAt,
     IReadOnlyList<BluetoothDeviceItem> Devices,
-    string StatusText);
+    string StatusText)
+{
+    /// <summary>PIN shown while pairing a device that displays or asks for one, else empty.</summary>
+    public string PairingPin { get; init; } = string.Empty;
+}
 
 public sealed record BluetoothDeviceItem(
     string Id,

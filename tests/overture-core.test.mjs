@@ -165,7 +165,9 @@ test("the shared bundle loads the runtime and the API knows the plugin", () => {
   const server = read("src/SteamLoader.App/Hosting/SteamLoaderApiServer.cs");
   const catalog = read("src/SteamLoader.App/Infrastructure/Settings/SteamLoaderPluginCatalog.cs");
   assert.match(host, /Assets\/overture-core\.js/);
-  assert.match(host, /Overture = new Infrastructure\.Overture\.OvertureService/);
+  // One Overture service: TFS Trailers shares its YouTube tools.
+  assert.match(host, /var overtureService = new Infrastructure\.Overture\.OvertureService/);
+  assert.match(host, /Overture = overtureService,/);
   assert.match(server, /OvertureApiEndpoints\.TryHandleAsync/);
   assert.match(server, /\["\/api\/overture"\] = "overture"/);
   assert.match(catalog, /new\("overture", "TFS Overture"/);

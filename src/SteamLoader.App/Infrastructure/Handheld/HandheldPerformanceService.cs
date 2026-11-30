@@ -24,6 +24,9 @@ public sealed class HandheldPerformanceService
     private HandheldPowerState _powerState = new();
     private string _lastAutomaticTargetKey = string.Empty;
     private int _lastAutomaticTdpWatts;
+    // True while a game profile's TDP is written. Only then does a game ending (or a game
+    // without a profile starting) put the global TDP back; otherwise games never touch the TDP.
+    private bool _gameProfileTdpActive;
     private HandheldDeviceProfile? _uiHapticDevice;
     private int? _uiHapticVibrationStrength;
     private bool? _uiHapticsEnabled;
@@ -331,12 +334,14 @@ public sealed class HandheldPerformanceService
                 SaveGlobalPowerProfile(device, _powerState.PowerSource, clamped, matchingMode?.Id ?? "custom");
                 _lastAutomaticTargetKey = _currentGame?.Key ?? string.Empty;
                 _lastAutomaticTdpWatts = clamped;
+                _gameProfileTdpActive = false;
             }
             else
             {
                 SaveCurrentGameProfile(device, _powerState.PowerSource, clamped);
                 _lastAutomaticTargetKey = _currentGame.Key;
                 _lastAutomaticTdpWatts = clamped;
+                _gameProfileTdpActive = true;
             }
 
             WriteCommand(device, clamped);
@@ -372,6 +377,7 @@ public sealed class HandheldPerformanceService
                 WriteCommand(device, clamped);
                 _lastAutomaticTargetKey = string.Empty;
                 _lastAutomaticTdpWatts = clamped;
+                _gameProfileTdpActive = false;
             }
 
             return GetSnapshot();
@@ -413,6 +419,7 @@ public sealed class HandheldPerformanceService
                 WriteCommand(device, clamped);
                 _lastAutomaticTargetKey = key;
                 _lastAutomaticTdpWatts = clamped;
+                _gameProfileTdpActive = true;
             }
 
             return GetSnapshot();
@@ -576,7 +583,26 @@ public sealed class HandheldPerformanceService
         }
     }
 
-    /// <summary>Used by the game monitor: hand-added apps count as "games" for their profile.</summary>
+    /// <summary>
+    /// Profiles of apps added by hand ("exe:" keys). The game monitor treats these apps as the
+    /// current game while their process runs, so their profile applies when they are started.
+    /// </summary>
+    internal IReadOnlyList<HandheldGameTdpProfile> ListExecutableProfiles()
+    {
+        lock (_sync)
+        {
+            if (!HandheldDeviceCatalog.SupportsTdp(_device))
+            {
+                return [];
+            }
+
+            return (LoadProfileSettings(_device).Profiles ?? [])
+                .Where(profile => profile.Key.StartsWith("exe:", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+        }
+    }
+
+    /// <summary>Whether a game or app already has its own profile.</summary>
     public bool HasProfile(string key)
     {
         if (string.IsNullOrWhiteSpace(key))
@@ -688,6 +714,7 @@ public sealed class HandheldPerformanceService
 
                 _lastAutomaticTargetKey = key;
                 _lastAutomaticTdpWatts = watts;
+                _gameProfileTdpActive = true;
                 NotifyActiveProfile(updated);
             }
 
@@ -764,10 +791,30 @@ public sealed class HandheldPerformanceService
                 _lastAutomaticTargetKey = string.Empty;
                 return null;
             }
-            var watts = profile is null
-                ? ResolveSettingsTdp(LoadSettings(device), _powerState.PowerSource)
-                : ResolveProfileTdp(profile, _powerState.PowerSource);
-            if (string.Equals(_lastAutomaticTargetKey, game.Key, StringComparison.OrdinalIgnoreCase) &&
+            if (profile is null)
+            {
+                // A game without its own profile never changes the TDP. Only a profile that is
+                // still in effect (another game's, or one just deleted) is put back to global.
+                _lastAutomaticTargetKey = game.Key;
+                if (!_gameProfileTdpActive)
+                {
+                    return null;
+                }
+
+                var globalWatts = ResolveSettingsTdp(LoadSettings(device), _powerState.PowerSource);
+                WriteCommand(device, globalWatts);
+                _lastAutomaticTdpWatts = globalWatts;
+                _gameProfileTdpActive = false;
+                return new HandheldAutomaticProfileResult(
+                    "Global profile",
+                    globalWatts,
+                    false,
+                    profileSettings.NotificationsEnabled);
+            }
+
+            var watts = ResolveProfileTdp(profile, _powerState.PowerSource);
+            if (_gameProfileTdpActive &&
+                string.Equals(_lastAutomaticTargetKey, game.Key, StringComparison.OrdinalIgnoreCase) &&
                 _lastAutomaticTdpWatts == watts)
             {
                 return null;
@@ -776,10 +823,11 @@ public sealed class HandheldPerformanceService
             WriteCommand(device, watts);
             _lastAutomaticTargetKey = game.Key;
             _lastAutomaticTdpWatts = watts;
+            _gameProfileTdpActive = true;
             return new HandheldAutomaticProfileResult(
                 game.Title,
                 watts,
-                profile is not null,
+                true,
                 profileSettings.NotificationsEnabled);
         }
     }
@@ -799,12 +847,14 @@ public sealed class HandheldPerformanceService
             var profileSettings = LoadProfileSettings(device);
             var settings = LoadSettings(device);
             var globalWatts = ResolveSettingsTdp(settings, _powerState.PowerSource);
-            var shouldRestore = profileSettings.AutoProfilesEnabled &&
+            // Only a game whose profile TDP is in effect gets the global TDP back on exit.
+            var shouldRestore = _gameProfileTdpActive &&
+                profileSettings.AutoProfilesEnabled &&
                 IsPawnIoInstalled() &&
-                HasUserTdpChoice(profileSettings) &&
-                (_lastAutomaticTdpWatts != globalWatts || !string.IsNullOrEmpty(_lastAutomaticTargetKey));
+                HasUserTdpChoice(profileSettings);
             _lastAutomaticTargetKey = string.Empty;
             _lastAutomaticTdpWatts = 0;
+            _gameProfileTdpActive = false;
             if (!shouldRestore)
             {
                 return null;
@@ -848,6 +898,7 @@ public sealed class HandheldPerformanceService
             WriteCommand(device, watts);
             _lastAutomaticTargetKey = _currentGame?.Key ?? string.Empty;
             _lastAutomaticTdpWatts = watts;
+            _gameProfileTdpActive = profile is not null;
 
             return new HandheldAutomaticProfileResult(
                 sourceChanged
@@ -1160,6 +1211,7 @@ public sealed class HandheldPerformanceService
                         ResolveSettingsTdp(global, "battery"))).ToArray()
                 });
                 _lastAutomaticTargetKey = game.Key;
+                _gameProfileTdpActive = true;
                 NotifyActiveProfile(FindCurrentGameProfile(device));
             }
             else if (!enabled && existing is not null)
@@ -1178,6 +1230,7 @@ public sealed class HandheldPerformanceService
 
                 _lastAutomaticTargetKey = game.Key;
                 _lastAutomaticTdpWatts = globalWatts;
+                _gameProfileTdpActive = false;
                 NotifyActiveProfile(null);
             }
 

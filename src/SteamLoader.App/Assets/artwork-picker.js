@@ -5,8 +5,9 @@
 // back button work natively:
 //  - tabs Cover / Wide / Hero / Logo / Icon (LB/RB switch tabs);
 //  - sources: SteamGridDB (exact match through the Steam app id, else title
-//    search; the match can be changed) and Steam's official store artwork,
-//    including seasonal event variants;
+//    search; the match can be changed), Steam's official store artwork,
+//    including seasonal event variants, and for OmniLibrary games the store's
+//    own artwork (Xbox, Epic, GOG, libretro box art);
 //  - SteamGridDB filters per artwork type (style, animated, size, NSFW,
 //    humor), remembered per type;
 //  - quality badges against Steam's slot size, large preview (X), apply (A),
@@ -14,7 +15,7 @@
 //
 // Inspired by Playhub Artworks (MIT, LoZazaMastro); independent code.
 (() => {
-  const version = 5;
+  const version = 6;
 
   // -----------------------------------------------------------------------
   // Pure helpers (tests reach them through window.__tfsArtworkPickerTestHooks)
@@ -390,7 +391,9 @@
       },
       h(Media, { asset, className: "tfs-art-media" }),
       h("div", { className: "tfs-art-badges" },
-        asset.source === "steam" ? h("span", { className: "tfs-art-badge" }, asset.label || "Steam") : null,
+        asset.source === "steam" || asset.source === "store"
+          ? h("span", { className: "tfs-art-badge" }, asset.label || (asset.source === "store" ? asset.author || "Store" : "Steam"))
+          : null,
         asset.width && asset.height ? h("span", { className: "tfs-art-badge" }, `${asset.width}×${asset.height}`) : null,
         h("span", { className: `tfs-art-badge ${quality.tone}` }, quality.label),
         asset.isAnimated ? h("span", { className: "tfs-art-badge" }, "Animated") : null,
@@ -710,7 +713,7 @@
         setAssets([]);
         setPage(0);
         setHasMore(false);
-        if (!game?.steamGridDbGameId || source === "steam") return undefined;
+        if (!game?.steamGridDbGameId || source === "steam" || source === "store") return undefined;
         setLoading(true);
         api(buildAssetQuery(game.steamGridDbGameId, typeId, filter, 0)).then(({ ok, payload }) => {
           if (!alive) return;
@@ -793,7 +796,12 @@
       };
 
       const official = game?.official?.[typeId] || [];
+      const storeAssets = game?.store?.[typeId] || [];
+      const storeName = String(game?.storeName || "").trim();
+      const hasStoreArt = Boolean(storeName) && Object.values(game?.store || {}).some((items) => items?.length);
       const steamGridDb = sortAssets(assets, typeId);
+      const sourcePills = [["all", "All sources"], ["steamgriddb", "SteamGridDB"], ["steam", "Steam official"]];
+      if (hasStoreArt) sourcePills.push(["store", storeName]);
       const matchText = !game
         ? "Looking up the game…"
         : game.steamGridDbGameId
@@ -829,7 +837,7 @@
             ...artworkTypes.map((type) => h(Pill, { key: type.id, active: type.id === typeId, label: type.label, onActivate: () => { setPreview(null); setTypeId(type.id); } })),
             h("span", { className: "tfs-art-glyph" }, "RB")),
           h(Focusable, { "flow-children": "row", navEntryPreferPosition: 2, className: "tfs-art-bar" },
-            ...[["all", "All sources"], ["steamgriddb", "SteamGridDB"], ["steam", "Steam official"]].map(([id, label]) =>
+            ...sourcePills.map(([id, label]) =>
               h(Pill, { key: `src-${id}`, active: source === id, label, onActivate: () => setSource(id) })),
             h(Pill, { key: "filters", active: showFilters, label: `Filters: ${filterSummary(typeId, filter)}`, onActivate: () => setShowFilters(!showFilters) }),
             h(Pill, { key: "match", active: showMatch, label: "Change match", onActivate: () => setShowMatch(!showMatch) }),
@@ -838,20 +846,29 @@
               : null,
             h(Pill, { key: "restore", active: false, label: "Restore Steam original", onActivate: restore }),
             h(Pill, { key: "tools", active: false, label: "Library tools", onActivate: () => window.__tfs?.routes?.navigate?.("/tfs/artworks") })),
-          showFilters && source !== "steam" ? h(Filters, { typeId, filter, onChange: updateFilter }) : null,
+          showFilters && source !== "steam" && source !== "store" ? h(Filters, { typeId, filter, onChange: updateFilter }) : null,
           showMatch && game ? h(MatchPanel, { game, onChosen: chooseMatch, onClose: () => setShowMatch(false) }) : null,
           h("div", { className: `tfs-art-status${status.error ? " is-error" : ""}` }, status.text),
           customUrl ? h("div", { className: "tfs-art-note" }, "This game uses custom artwork for this slot. \"Restore Steam original\" removes it.") : null,
-          !game?.steamGridDbKeyConfigured && source !== "steam"
+          !game?.steamGridDbKeyConfigured && source !== "steam" && source !== "store"
             ? h("div", { className: "tfs-art-note" }, "Tip: your own SteamGridDB API key (TFS Artworks settings in Quick Access) avoids the shared key's limits.")
             : null,
-          source !== "steamgriddb" && official.length
+          (source === "all" || source === "store") && storeAssets.length
+            ? [
+              h("div", { key: "store-head", className: "tfs-art-section" }, `${storeName} store`),
+              h(Grid, { key: "store-grid", assets: storeAssets, typeId, appliedKey, onApply: apply, onPreview: setPreview }),
+            ]
+            : null,
+          source === "store" && !storeAssets.length
+            ? h("div", { className: "tfs-art-empty" }, `${storeName} has no artwork of this type for this game.`)
+            : null,
+          (source === "all" || source === "steam") && official.length
             ? [
               h("div", { key: "steam-head", className: "tfs-art-section" }, "Steam official"),
               h(Grid, { key: "steam-grid", assets: official, typeId, appliedKey, onApply: apply, onPreview: setPreview }),
             ]
             : null,
-          source !== "steam"
+          source === "all" || source === "steamgriddb"
             ? [
               h("div", { key: "sgdb-head", className: "tfs-art-section" }, `SteamGridDB${steamGridDb.length ? ` · ${steamGridDb.length}, best quality first` : ""}`),
               steamGridDb.length

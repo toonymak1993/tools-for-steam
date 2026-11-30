@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Windows accepts this unsigned descriptor (catalog FFFF) only while Developer
+  Mode is on. Tools for Steam turns Developer Mode on once (administrator
+  approval) when the user enables the Xbox full screen experience integration.
+-->
+<CustomCapabilityDescriptor xmlns="http://schemas.microsoft.com/appx/2018/sccd">
+  <CustomCapabilities>
+    <CustomCapability Name="Microsoft.appCategory.gamingHome_8wekyb3d8bbwe" />
+  </CustomCapabilities>
+  <AuthorizedEntities AllowAny="true" />
+  <Catalog>FFFF</Catalog>
+</CustomCapabilityDescriptor>

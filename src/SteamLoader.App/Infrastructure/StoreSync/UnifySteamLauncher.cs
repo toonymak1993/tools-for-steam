@@ -12,7 +12,7 @@ namespace SteamLoader.App.Infrastructure.StoreSync;
 /// The managed shortcuts are the bridge into Steam's native library UI; Xbox remains
 /// responsible for account licensing and installation.
 /// </summary>
-internal static class UnifySteamLauncher
+internal static partial class UnifySteamLauncher
 {
     internal enum UbisoftAccountLinkState
     {
@@ -1209,7 +1209,7 @@ internal static class UnifySteamLauncher
 
     private static void CancelGogDownload(string gameId)
     {
-        var baseDirectory = Path.GetFullPath(GetGogPreferredInstallPath());
+        var baseDirectory = Path.GetFullPath(GetGogInstallBase(gameId));
         var transaction = GogOperationJournal.Get(gameId);
         var installDirectory =
             transaction is not null &&
@@ -1447,8 +1447,31 @@ internal static class UnifySteamLauncher
             }
 
             var updateRequired = IsEpicUpdateRequired(alreadyInstalled, cachedGame);
+            var configuration = LoadStoreSyncConfiguration();
+            configuration.UnifySteam.Stores.TryGetValue(storeId, out var epicStore);
+            var downloadWorkers = Math.Clamp(epicStore?.DownloadWorkers ?? 16, 1, 32);
+            var downloadTimeoutSeconds = Math.Clamp(
+                epicStore?.DownloadTimeoutSeconds ?? 60,
+                15,
+                300);
+            var installChoice = OmniLibraryInstallChoices.Get(storeId, appName);
+            var chosenBasePath = OmniLibraryInstallChoices.NormalizeBasePath(installChoice?.BasePath);
+            var installPath = !string.IsNullOrWhiteSpace(chosenBasePath)
+                ? chosenBasePath
+                : epicStore?.InstallPath ?? string.Empty;
+            var includeDlc = installChoice?.IncludeDlc ?? true;
             if (alreadyInstalled && !updateRequired)
             {
+                // A repeated Install also brings DLC that failed or was
+                // bought after the base game was installed.
+                var missingDlc = includeDlc
+                    ? InstallMissingEpicDlcs(
+                        legendary,
+                        cachedGame,
+                        appName,
+                        downloadWorkers,
+                        downloadTimeoutSeconds)
+                    : 0;
                 if (!CompleteEpicWindowsSetup(
                         legendary,
                         cachedGame,
@@ -1457,18 +1480,14 @@ internal static class UnifySteamLauncher
                     return 1;
                 }
 
-                UnifySteamDownloadStatusStore.Update(storeId, appName, "completed", 100, "Installed.");
+                UnifySteamDownloadStatusStore.Update(
+                    storeId,
+                    appName,
+                    "completed",
+                    100,
+                    DescribeEpicInstalled(missingDlc));
                 return 0;
             }
-
-            var configuration = LoadStoreSyncConfiguration();
-            configuration.UnifySteam.Stores.TryGetValue(storeId, out var epicStore);
-            var downloadWorkers = Math.Clamp(epicStore?.DownloadWorkers ?? 16, 1, 32);
-            var downloadTimeoutSeconds = Math.Clamp(
-                epicStore?.DownloadTimeoutSeconds ?? 60,
-                15,
-                300);
-            var installPath = epicStore?.InstallPath ?? string.Empty;
             EpicDownloadRunResult? lastResult = null;
             var lastAttempt = 1;
 
@@ -1521,6 +1540,14 @@ internal static class UnifySteamLauncher
                     attempt);
                 if (lastResult.ExitCode == 0)
                 {
+                    var missingDlc = includeDlc
+                        ? InstallMissingEpicDlcs(
+                            legendary,
+                            cachedGame,
+                            appName,
+                            downloadWorkers,
+                            downloadTimeoutSeconds)
+                        : 0;
                     UnifySteamDownloadStatusStore.Update(
                         storeId,
                         appName,
@@ -1545,7 +1572,7 @@ internal static class UnifySteamLauncher
                         appName,
                         "completed",
                         100,
-                        "Installed.",
+                        DescribeEpicInstalled(missingDlc),
                         downloadedBytes: Math.Max(
                             lastResult.DownloadedBytes,
                             plan.DiskSizeBytes),
@@ -1644,6 +1671,140 @@ internal static class UnifySteamLauncher
                 totalBytes: current.TotalBytes,
                 attempt: current.Attempt);
             return Fail($"The Epic download failed: {exception.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Installs the game's owned Epic DLC that has files of its own into the
+    /// installed base game, like the Epic Games Launcher. Returns how many
+    /// failed: a failed DLC is logged and installed by the next Install
+    /// request, the base game stays playable meanwhile.
+    /// </summary>
+    private static int InstallMissingEpicDlcs(
+        string legendary,
+        UnifySteamGameCacheEntry? cachedGame,
+        string appName,
+        int downloadWorkers,
+        int downloadTimeoutSeconds)
+    {
+        const string storeId = "epic-games";
+        var missing = GetMissingEpicDlcAppNames(
+            cachedGame?.DlcAppNames,
+            ReadLegendaryInstalledAppNames());
+        var failed = 0;
+        for (var index = 0; index < missing.Count; index++)
+        {
+            var dlcAppName = missing[index];
+            var prefix = $"DLC {index + 1}/{missing.Count}";
+            UnifySteamDownloadStatusStore.Update(
+                storeId,
+                appName,
+                "downloading",
+                0,
+                $"{prefix} · Starting download.");
+            var plan = BuildEpicDlcDownloadPlan(legendary, dlcAppName);
+            var result = RunHiddenDownloadAndTrack(
+                legendary,
+                [
+                    "-y",
+                    "install",
+                    dlcAppName,
+                    "--skip-sdl",
+                    "--max-workers",
+                    downloadWorkers.ToString(CultureInfo.InvariantCulture),
+                    "--dl-timeout",
+                    downloadTimeoutSeconds.ToString(CultureInfo.InvariantCulture),
+                ],
+                storeId,
+                appName,
+                plan,
+                1,
+                prefix);
+            if (result.ExitCode != 0)
+            {
+                failed++;
+            }
+
+            WriteEpicDownloadLog(
+                appName,
+                1,
+                result.ExitCode == 0
+                    ? $"dlc {dlcAppName} installed"
+                    : $"dlc {dlcAppName} failed exit={result.ExitCode} {NormalizeEpicDownloadDiagnostic(result.Diagnostic)}");
+        }
+
+        return failed;
+    }
+
+    internal static string DescribeEpicInstalled(int failedDlcCount)
+    {
+        return failedDlcCount switch
+        {
+            <= 0 => "Installed.",
+            1 => "Installed. One DLC could not be downloaded; the next Install request retries it.",
+            _ => $"Installed. {failedDlcCount} DLC could not be downloaded; the next Install request retries them.",
+        };
+    }
+
+    internal static IReadOnlyList<string> GetMissingEpicDlcAppNames(
+        IEnumerable<string>? dlcAppNames,
+        IReadOnlySet<string> installedAppNames)
+    {
+        return (dlcAppNames ?? [])
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(name => !installedAppNames.Contains(name))
+            .ToArray();
+    }
+
+    private static HashSet<string> ReadLegendaryInstalledAppNames()
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var path = UnifySteamService.LegendaryInstalledJsonPath;
+            if (!File.Exists(path))
+            {
+                return names;
+            }
+
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var property in document.RootElement.EnumerateObject())
+                {
+                    names.Add(property.Name);
+                }
+            }
+        }
+        catch
+        {
+            // An unreadable record only means the DLC is offered again.
+        }
+
+        return names;
+    }
+
+    private static EpicDownloadPlan BuildEpicDlcDownloadPlan(string legendary, string dlcAppName)
+    {
+        try
+        {
+            var output = RunHiddenAndCapture(legendary, "info", dlcAppName, "--json");
+            using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(output) ? "{}" : output);
+            var root = document.RootElement;
+            var manifest = root.TryGetProperty("manifest", out var manifestNode) &&
+                           manifestNode.ValueKind == JsonValueKind.Object
+                ? manifestNode
+                : root;
+            return new EpicDownloadPlan(
+                string.Empty,
+                ReadJsonInt64(manifest, "download_size"),
+                ReadJsonInt64(manifest, "disk_size"),
+                0);
+        }
+        catch
+        {
+            return new EpicDownloadPlan(string.Empty, 0, 0, 0);
         }
     }
 
@@ -1858,7 +2019,14 @@ internal static class UnifySteamLauncher
                 gogStoreConfiguration.DownloadWorkers,
                 1,
                 32);
-            var baseDirectory = GetGogPreferredInstallPath();
+            var installChoice = OmniLibraryInstallChoices.Get(storeId, gameId);
+            if (installChoice?.IncludeDlc is { } chosenIncludeDlc)
+            {
+                includeDlc = chosenIncludeDlc;
+            }
+
+            var gameLanguage = OmniLibraryInstallChoices.NormalizeLanguage(installChoice?.Language);
+            var baseDirectory = GetGogInstallBase(gameId);
             Directory.CreateDirectory(baseDirectory);
 
             var transaction = GogOperationJournal.Get(gameId);
@@ -2039,7 +2207,8 @@ internal static class UnifySteamLauncher
                 Math.Max(
                     previous.DownloadedBytes,
                     transaction.DownloadedBytes),
-                includeDlc);
+                includeDlc,
+                gameLanguage);
             EnsureDownloadHasSpace(
                 "GOG",
                 plan.InstallDirectory,
@@ -2063,6 +2232,13 @@ internal static class UnifySteamLauncher
                 ManagedGogDlHelper.GetSupportDirectory(gameId),
             };
             arguments.Add(includeDlc ? "--with-dlcs" : "--skip-dlcs");
+            if (!string.IsNullOrWhiteSpace(gameLanguage))
+            {
+                // Updates and repairs keep the language the game was installed in.
+                arguments.Add("--lang");
+                arguments.Add(gameLanguage);
+            }
+
             arguments.Add("--max-workers");
             arguments.Add(downloadWorkers.ToString(CultureInfo.InvariantCulture));
             ManagedDownloadRunResult? lastResult = null;
@@ -2359,7 +2535,7 @@ internal static class UnifySteamLauncher
                 const string storeId = "gog-galaxy";
                 try
                 {
-                    var baseDirectory = GetGogPreferredInstallPath();
+                    var baseDirectory = GetGogInstallBase(gameId);
                     var installRoot = FindKnownGogInstallRoot(baseDirectory, gameId);
                     if (string.IsNullOrWhiteSpace(installRoot) || !Directory.Exists(installRoot))
                     {
@@ -3634,7 +3810,7 @@ internal static class UnifySteamLauncher
 
     private static int RunGog(string gameId)
     {
-        var baseDirectory = GetGogPreferredInstallPath();
+        var baseDirectory = GetGogInstallBase(gameId);
         Directory.CreateDirectory(baseDirectory);
 
         var installRoot = FindKnownGogInstallRoot(baseDirectory, gameId);
@@ -3715,126 +3891,153 @@ internal static class UnifySteamLauncher
                 gameId,
                 "GOG Galaxy launch preference is enabled, but Galaxy is unavailable; using direct launch");
         }
-        string helperFailure = string.Empty;
-        if (launchTask?.RequiresElevation == true)
-        {
-            WriteGogLaunchLog(
-                gameId,
-                $"elevated manifest launch requested task={launchTask.Index} executable={launchTask.ExecutablePath}");
-            if (TryRunGogLaunchTask(launchTask, out var elevatedLaunchError))
-            {
-                WriteGogLaunchLog(
-                    gameId,
-                    $"elevated manifest launch completed executable={launchTask.ExecutablePath}");
-                return 0;
-            }
 
-            helperFailure = NormalizeGogLaunchDiagnostic(elevatedLaunchError);
-            WriteGogLaunchLog(
-                gameId,
-                $"elevated manifest launch failed error={helperFailure}");
-        }
-
-        if (!string.IsNullOrWhiteSpace(gogdl) &&
-            !string.IsNullOrWhiteSpace(authPath) &&
-            launchTask is not null &&
-            !launchTask.RequiresElevation)
+        // Cloud saves follow the session like GOG Galaxy: down before the game
+        // starts, up after it exits (only when it really ran).
+        GogCloudSaveSync.TrySync(
+            gogdl,
+            authPath,
+            installRoot,
+            gameId,
+            "before launch",
+            message => WriteGogLaunchLog(gameId, message));
+        var sessionResult = LaunchGogSession();
+        if (sessionResult == 0)
         {
-            WriteGogLaunchLog(
-                gameId,
-                $"helper launch requested task={launchTask.Index} category={launchTask.Category} " +
-                $"primary={launchTask.IsPrimary} executable={launchTask.ExecutablePath}");
-            var helperResult = RunGogHelperAndTrack(
+            GogCloudSaveSync.TrySync(
                 gogdl,
-                launchTask,
-                [
-                    "--auth-config-path",
-                    authPath,
-                    "launch",
-                    installRoot,
-                    gameId,
-                    "--platform",
-                    "windows",
-                    "--prefer-task",
-                    launchTask.Index.ToString(CultureInfo.InvariantCulture),
-                ]);
-            WriteGogLaunchLog(
+                authPath,
+                installRoot,
                 gameId,
-                $"helper launch finished exit={helperResult.ExitCode} " +
-                $"observed={helperResult.TargetProcessObserved} " +
-                $"durationMs={(long)helperResult.Duration.TotalMilliseconds} " +
-                $"output={NormalizeGogLaunchDiagnostic(helperResult.DiagnosticOutput)}");
-
-            // gogdl waits for the selected task on Windows. Once the game was observed,
-            // or the helper stayed alive long enough to represent a real game session,
-            // a non-zero game exit code must not trigger a second launch.
-            if (helperResult.ExitCode == 0 ||
-                helperResult.TargetProcessObserved ||
-                helperResult.Duration.TotalMilliseconds >= GogLaunchFallbackThresholdMilliseconds)
-            {
-                return 0;
-            }
-
-            helperFailure = NormalizeGogLaunchDiagnostic(helperResult.DiagnosticOutput);
-            WriteGogLaunchLog(gameId, "helper failed before a game process was established; trying manifest fallback");
+                "after exit",
+                message => WriteGogLaunchLog(gameId, message));
         }
 
-        var manifestFailure = string.Empty;
-        if (launchTask is not null &&
-            !launchTask.RequiresElevation &&
-            TryRunGogLaunchTask(launchTask, out manifestFailure))
-        {
-            WriteGogLaunchLog(gameId, $"manifest fallback completed executable={launchTask.ExecutablePath}");
-            return 0;
-        }
-        else if (!string.IsNullOrWhiteSpace(manifestFailure))
-        {
-            WriteGogLaunchLog(
-                gameId,
-                $"manifest fallback failed executable={launchTask?.ExecutablePath ?? "<none>"} " +
-                $"error={NormalizeGogLaunchDiagnostic(manifestFailure)}");
-        }
+        return sessionResult;
 
-        if (!string.IsNullOrWhiteSpace(executablePath) &&
-            File.Exists(executablePath) &&
-            launchTask?.RequiresElevation != true)
+        int LaunchGogSession()
         {
-            try
-            {
-                return RunGogExecutable(executablePath, installRoot);
-            }
-            catch (Exception exception)
+            string helperFailure = string.Empty;
+            if (launchTask?.RequiresElevation == true)
             {
                 WriteGogLaunchLog(
                     gameId,
-                    $"resolved executable fallback failed executable={executablePath} error={exception.Message}");
+                    $"elevated manifest launch requested task={launchTask.Index} executable={launchTask.ExecutablePath}");
+                if (TryRunGogLaunchTask(launchTask, out var elevatedLaunchError))
+                {
+                    WriteGogLaunchLog(
+                        gameId,
+                        $"elevated manifest launch completed executable={launchTask.ExecutablePath}");
+                    return 0;
+                }
+
+                helperFailure = NormalizeGogLaunchDiagnostic(elevatedLaunchError);
+                WriteGogLaunchLog(
+                    gameId,
+                    $"elevated manifest launch failed error={helperFailure}");
             }
-        }
 
-        var galaxyClient = FindGogGalaxyClientPath();
-        if (!string.IsNullOrWhiteSpace(galaxyClient))
-        {
-            return !string.IsNullOrWhiteSpace(installRoot)
-                ? RunGogGalaxy(galaxyClient, gameId, installRoot, executablePath)
-                : OpenGogGalaxyGameView(galaxyClient, gameId);
-        }
+            if (!string.IsNullOrWhiteSpace(gogdl) &&
+                !string.IsNullOrWhiteSpace(authPath) &&
+                launchTask is not null &&
+                !launchTask.RequiresElevation)
+            {
+                WriteGogLaunchLog(
+                    gameId,
+                    $"helper launch requested task={launchTask.Index} category={launchTask.Category} " +
+                    $"primary={launchTask.IsPrimary} executable={launchTask.ExecutablePath}");
+                var helperResult = RunGogHelperAndTrack(
+                    gogdl,
+                    launchTask,
+                    [
+                        "--auth-config-path",
+                        authPath,
+                        "launch",
+                        installRoot,
+                        gameId,
+                        "--platform",
+                        "windows",
+                        "--prefer-task",
+                        launchTask.Index.ToString(CultureInfo.InvariantCulture),
+                    ]);
+                WriteGogLaunchLog(
+                    gameId,
+                    $"helper launch finished exit={helperResult.ExitCode} " +
+                    $"observed={helperResult.TargetProcessObserved} " +
+                    $"durationMs={(long)helperResult.Duration.TotalMilliseconds} " +
+                    $"output={NormalizeGogLaunchDiagnostic(helperResult.DiagnosticOutput)}");
 
-        if (string.IsNullOrWhiteSpace(gogdl))
-        {
-            return Fail("The GOG helper is unavailable and no usable game executable was found.");
-        }
+                // gogdl waits for the selected task on Windows. Once the game was observed,
+                // or the helper stayed alive long enough to represent a real game session,
+                // a non-zero game exit code must not trigger a second launch.
+                if (helperResult.ExitCode == 0 ||
+                    helperResult.TargetProcessObserved ||
+                    helperResult.Duration.TotalMilliseconds >= GogLaunchFallbackThresholdMilliseconds)
+                {
+                    return 0;
+                }
 
-        if (string.IsNullOrWhiteSpace(authPath))
-        {
-            return Fail("No GOG sign-in data was found. Connect GOG in OmniLibrary first.");
-        }
+                helperFailure = NormalizeGogLaunchDiagnostic(helperResult.DiagnosticOutput);
+                WriteGogLaunchLog(gameId, "helper failed before a game process was established; trying manifest fallback");
+            }
 
-        if (!string.IsNullOrWhiteSpace(helperFailure))
-        {
-            return Fail($"GOG could not start this game. Refresh OmniLibrary and try again. Details: {helperFailure}");
-        }
+            var manifestFailure = string.Empty;
+            if (launchTask is not null &&
+                !launchTask.RequiresElevation &&
+                TryRunGogLaunchTask(launchTask, out manifestFailure))
+            {
+                WriteGogLaunchLog(gameId, $"manifest fallback completed executable={launchTask.ExecutablePath}");
+                return 0;
+            }
+            else if (!string.IsNullOrWhiteSpace(manifestFailure))
+            {
+                WriteGogLaunchLog(
+                    gameId,
+                    $"manifest fallback failed executable={launchTask?.ExecutablePath ?? "<none>"} " +
+                    $"error={NormalizeGogLaunchDiagnostic(manifestFailure)}");
+            }
 
-        return Fail("The GOG game executable could not be resolved. Refresh OmniLibrary or start the title once in GOG Galaxy.");
+            if (!string.IsNullOrWhiteSpace(executablePath) &&
+                File.Exists(executablePath) &&
+                launchTask?.RequiresElevation != true)
+            {
+                try
+                {
+                    return RunGogExecutable(executablePath, installRoot);
+                }
+                catch (Exception exception)
+                {
+                    WriteGogLaunchLog(
+                        gameId,
+                        $"resolved executable fallback failed executable={executablePath} error={exception.Message}");
+                }
+            }
+
+            var galaxyClient = FindGogGalaxyClientPath();
+            if (!string.IsNullOrWhiteSpace(galaxyClient))
+            {
+                return !string.IsNullOrWhiteSpace(installRoot)
+                    ? RunGogGalaxy(galaxyClient, gameId, installRoot, executablePath)
+                    : OpenGogGalaxyGameView(galaxyClient, gameId);
+            }
+
+            if (string.IsNullOrWhiteSpace(gogdl))
+            {
+                return Fail("The GOG helper is unavailable and no usable game executable was found.");
+            }
+
+            if (string.IsNullOrWhiteSpace(authPath))
+            {
+                return Fail("No GOG sign-in data was found. Connect GOG in OmniLibrary first.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(helperFailure))
+            {
+                return Fail($"GOG could not start this game. Refresh OmniLibrary and try again. Details: {helperFailure}");
+            }
+
+            return Fail("The GOG game executable could not be resolved. Refresh OmniLibrary or start the title once in GOG Galaxy.");
+        }
     }
 
     private static GogHelperLaunchResult RunGogHelperAndTrack(
@@ -5039,7 +5242,8 @@ internal static class UnifySteamLauncher
         string gameId,
         string installDirectory,
         long persistedCompletedBytes,
-        bool includeDlc)
+        bool includeDlc,
+        string language = "")
     {
         long diskSizeBytes = 0;
         try
@@ -5060,6 +5264,7 @@ internal static class UnifySteamLauncher
             {
                 long commonBytes = 0;
                 long largestLanguageBytes = 0;
+                long chosenLanguageBytes = -1;
                 foreach (var size in sizes.EnumerateObject())
                 {
                     var bytes = size.Value.ValueKind == JsonValueKind.Object
@@ -5074,10 +5279,16 @@ internal static class UnifySteamLauncher
                         largestLanguageBytes = Math.Max(
                             largestLanguageBytes,
                             bytes);
+                        if (!string.IsNullOrWhiteSpace(language) &&
+                            string.Equals(size.Name, language, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosenLanguageBytes = bytes;
+                        }
                     }
                 }
 
-                diskSizeBytes = checked(commonBytes + largestLanguageBytes);
+                diskSizeBytes = checked(commonBytes +
+                    (chosenLanguageBytes >= 0 ? chosenLanguageBytes : largestLanguageBytes));
             }
         }
         catch (Exception exception)
@@ -5394,7 +5605,8 @@ internal static class UnifySteamLauncher
         string storeId,
         string gameId,
         EpicDownloadPlan plan,
-        int attempt)
+        int attempt,
+        string? detailPrefix = null)
     {
         using var process = new Process
         {
@@ -5505,6 +5717,7 @@ internal static class UnifySteamLauncher
                     gameId,
                     "downloading",
                     lastProgress,
+                    (string.IsNullOrWhiteSpace(detailPrefix) ? string.Empty : $"{detailPrefix} · ") +
                     BuildEpicDownloadDetail(
                         lastProgress,
                         downloadBytesPerSecond,

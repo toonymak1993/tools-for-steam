@@ -25,10 +25,13 @@ test("splash settings describe the Console Mode start without the removed Xbox M
   assert.doesNotMatch(popup, /Xbox Mode/);
 });
 
-test("startup settings offer only Console Mode and eTray (Shell Takeover was removed)", () => {
+test("startup settings offer Console Mode, eTray and Manual (Shell Takeover was removed)", () => {
   assert.doesNotMatch(popup, /Shell Takeover/);
   assert.doesNotMatch(popup, /setStartupMode\("shell"\)/);
   assert.doesNotMatch(popup, /windows-shell-start-delay/);
   assert.match(popup, /setStartupMode\("console"\)/);
   assert.match(popup, /setStartupMode\("tray"\)/);
+  assert.match(popup, /setStartupMode\("manual"\)/);
+  assert.match(popup, /const startupModeSlotCount = 3;/);
+  assert.match(popup, /return mode === "tray" \|\| mode === "manual" \? mode : "console";/);
 });

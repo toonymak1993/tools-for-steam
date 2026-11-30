@@ -62,9 +62,11 @@ internal static class OmniLibraryLoginRuntime
             CreateNoWindow = false,
         };
         startInfo.ArgumentList.Add($"{LoginArgumentPrefix}{profile.StoreId}");
-        return Process.Start(startInfo)
-               ?? throw new InvalidOperationException(
-                   $"Tools for Steam could not start the {profile.Title} sign-in window.");
+        var process = Process.Start(startInfo)
+                      ?? throw new InvalidOperationException(
+                          $"Tools for Steam could not start the {profile.Title} sign-in window.");
+        OmniLibraryLoginWindowFocus.AllowForeground(process);
+        return process;
     }
 
     public static void ClearUserData(string storeId)
@@ -154,33 +156,35 @@ internal static class OmniLibraryLoginRuntime
     // helper's own two-minute sign-in limit.
     private static readonly TimeSpan AuthenticationTimeout = TimeSpan.FromMinutes(6);
 
-    private const int ShowWindowRestore = 9;
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static extern bool SetForegroundWindow(IntPtr windowHandle);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static extern bool ShowWindow(IntPtr windowHandle, int command);
-
     /// <summary>
-    /// Brings an already open sign-in window back in front. A second Sign In
-    /// press used to do nothing when the window had fallen behind Big Picture.
+    /// Brings an already open sign-in window back in front (a second Sign In
+    /// press). The window is an ordinary one the user may leave in the
+    /// background; this is the controller-friendly way back to it. The running
+    /// sign-in process is asked to come forward itself: it may take the
+    /// foreground, the background host may not.
     /// </summary>
-    public static void TryActivate(Process process)
+    public static void TryActivate(Process process, string storeId)
     {
         try
         {
-            process.Refresh();
-            var handle = process.MainWindowHandle;
-            if (handle == IntPtr.Zero)
+            if (EventWaitHandle.TryOpenExisting(
+                    OmniLibraryLoginWindowFocus.ActivationEventName(storeId),
+                    out var activation))
             {
+                using (activation)
+                {
+                    activation.Set();
+                }
+
                 return;
             }
 
-            ShowWindow(handle, ShowWindowRestore);
-            SetForegroundWindow(handle);
+            process.Refresh();
+            var handle = process.MainWindowHandle;
+            if (handle != IntPtr.Zero)
+            {
+                OmniLibraryLoginWindowFocus.TryBringToForeground(handle, keepTopMost: false);
+            }
         }
         catch
         {
@@ -199,6 +203,13 @@ internal static class OmniLibraryLoginRuntime
         private readonly WebView2 _webView = new();
         private readonly TextBlock _statusText = new();
         private readonly System.Windows.Controls.Button _closeButton = new();
+        private readonly System.Windows.Controls.Button _steamButton = new();
+        private readonly CancellationTokenSource _lifetime = new();
+        private IntPtr _handle;
+        private bool _openedOverBigPicture;
+        private bool _foregroundAtClose;
+        private int _loggedHttpErrors;
+        private OmniLibraryLoginGamepad? _gamepad;
         private bool _completing;
         private bool _successful;
 
@@ -208,15 +219,242 @@ internal static class OmniLibraryLoginRuntime
             Title = $"OmniLibrary - {profile.Title} Sign-In";
             Background = WindowBackground;
             Foreground = WpfBrushes.White;
-            WindowStyle = WindowStyle.None;
-            WindowState = WindowState.Maximized;
-            ResizeMode = ResizeMode.NoResize;
-            Topmost = true;
+            // An ordinary window, as in ORBIT: title bar, movable, resizable,
+            // never top-most. The user can switch to Steam or any other app
+            // and come back (taskbar, Alt+Tab, Sign In again). Bounds come
+            // from the monitor Big Picture is on (SourceInitialized).
+            WindowStyle = WindowStyle.SingleBorderWindow;
+            WindowState = WindowState.Normal;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            ResizeMode = ResizeMode.CanResize;
+            Width = 1120;
+            Height = 860;
+            MinWidth = 640;
+            MinHeight = 520;
+            Topmost = false;
             ShowInTaskbar = true;
+            ShowActivated = true;
             Content = BuildContent();
             KeyDown += OnKeyDown;
+            SourceInitialized += OnSourceInitialized;
+            ContentRendered += (_, _) => ClaimForeground();
             Loaded += OnLoaded;
-            Closed += (_, _) => _webView.Dispose();
+            Closing += (_, _) => _foregroundAtClose = OmniLibraryLoginWindowFocus.IsForeground(_handle);
+            Closed += OnClosed;
+            OmniLibraryLoginLog.Write(profile.StoreId, "Sign-in window opened.");
+        }
+
+        private void OnSourceInitialized(object? sender, EventArgs e)
+        {
+            _handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            _openedOverBigPicture = OmniLibraryLoginWindowFocus.FindBigPictureWindow() != IntPtr.Zero;
+            OmniLibraryLoginWindowFocus.PlaceOnTargetMonitor(_handle);
+            _steamButton.Visibility = _openedOverBigPicture ? Visibility.Visible : Visibility.Collapsed;
+            StartActivationListener();
+        }
+
+        /// <summary>
+        /// Takes the foreground once, retried briefly while Steam settles, when
+        /// the window opens or a second Sign In press asks for it. A newly
+        /// opened window behind Big Picture would be unreachable with the
+        /// controller. After that the window never takes the foreground back:
+        /// switching to Steam or another app is the user's choice.
+        /// </summary>
+        private void ClaimForeground()
+        {
+            if (_handle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            if (OmniLibraryLoginWindowFocus.TryBringToForeground(_handle, keepTopMost: false))
+            {
+                FocusPage();
+                return;
+            }
+
+            var attempt = 0;
+            var retry = new System.Windows.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(350),
+            };
+            retry.Tick += (_, _) =>
+            {
+                attempt++;
+                if (_lifetime.IsCancellationRequested ||
+                    OmniLibraryLoginWindowFocus.IsForeground(_handle) ||
+                    attempt > 8)
+                {
+                    retry.Stop();
+                    return;
+                }
+
+                if (OmniLibraryLoginWindowFocus.TryBringToForeground(_handle, keepTopMost: false))
+                {
+                    FocusPage();
+                }
+            };
+            retry.Start();
+        }
+
+        /// <summary>Back to Big Picture; this window stays open behind it.</summary>
+        private void SwitchToSteam()
+        {
+            OmniLibraryLoginGamepad.HideTouchKeyboard();
+            if (!OmniLibraryLoginWindowFocus.SwitchToBigPicture())
+            {
+                WindowState = WindowState.Minimized;
+            }
+        }
+
+        private void FocusPage()
+        {
+            try
+            {
+                Activate();
+                _webView.Focus();
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>A second Sign In press signals this event (see TryActivate).</summary>
+        private void StartActivationListener()
+        {
+            EventWaitHandle activation;
+            try
+            {
+                activation = new EventWaitHandle(
+                    false,
+                    EventResetMode.AutoReset,
+                    OmniLibraryLoginWindowFocus.ActivationEventName(_profile.StoreId));
+            }
+            catch
+            {
+                return;
+            }
+
+            var token = _lifetime.Token;
+            var thread = new Thread(() =>
+            {
+                using (activation)
+                {
+                    var handles = new WaitHandle[] { activation, token.WaitHandle };
+                    while (WaitHandle.WaitAny(handles) == 0)
+                    {
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (WindowState == WindowState.Minimized)
+                            {
+                                WindowState = WindowState.Normal;
+                            }
+
+                            ClaimForeground();
+                        });
+                    }
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "OmniLibrary sign-in activation",
+            };
+            thread.Start();
+        }
+
+        private void OnClosed(object? sender, EventArgs e)
+        {
+            _lifetime.Cancel();
+            _gamepad?.Dispose();
+            OmniLibraryLoginGamepad.HideTouchKeyboard();
+            _webView.Dispose();
+            OmniLibraryLoginLog.Write(
+                _profile.StoreId,
+                _successful ? "Sign-in window closed after success." : "Sign-in window closed without sign-in.");
+            if (_openedOverBigPicture && _foregroundAtClose)
+            {
+                // Back to Big Picture with the controller driving Steam again,
+                // unless the user had already switched somewhere else.
+                OmniLibraryLoginWindowFocus.ReleaseForeground();
+                OmniLibraryLoginWindowFocus.ReturnToBigPicture();
+            }
+        }
+
+        private void StartGamepad()
+        {
+            _gamepad = new OmniLibraryLoginGamepad(
+                Dispatcher,
+                () => OmniLibraryLoginWindowFocus.IsForeground(_handle),
+                action => _ = OnGamepadActionAsync(action));
+            _gamepad.Start();
+        }
+
+        private async Task OnGamepadActionAsync(string action)
+        {
+            if (action == "view")
+            {
+                SwitchToSteam();
+                return;
+            }
+
+            if (_webView.CoreWebView2 is null)
+            {
+                if (action == "b" && !_completing)
+                {
+                    Close();
+                }
+
+                return;
+            }
+
+            if (action == "x")
+            {
+                OmniLibraryLoginGamepad.ShowTouchKeyboard(toggle: true);
+                return;
+            }
+
+            if (action == "b" && OmniLibraryLoginGamepad.HideTouchKeyboard())
+            {
+                return;
+            }
+
+            string result;
+            try
+            {
+                // Give a key Steam Input may have produced for the same press a
+                // moment to reach the page, so the page script can skip ours.
+                if (!action.StartsWith("scroll:", StringComparison.Ordinal))
+                {
+                    await Task.Delay(60);
+                }
+
+                var raw = await _webView.CoreWebView2.ExecuteScriptAsync(
+                    $"window.__tfsLoginPad ? window.__tfsLoginPad.run({JsonSerializer.Serialize(action)}) : 'missing'");
+                result = JsonSerializer.Deserialize<string>(raw) ?? string.Empty;
+            }
+            catch
+            {
+                return;
+            }
+
+            switch (result)
+            {
+                case "text":
+                    _webView.Focus();
+                    OmniLibraryLoginGamepad.ShowTouchKeyboard();
+                    break;
+                case "back":
+                    if (_webView.CoreWebView2.CanGoBack)
+                    {
+                        _webView.CoreWebView2.GoBack();
+                    }
+                    else if (!_completing)
+                    {
+                        Close();
+                    }
+
+                    break;
+            }
         }
 
         public int ResultCode => _successful ? 0 : 1;
@@ -230,43 +468,67 @@ internal static class OmniLibraryLoginRuntime
             var header = new Grid
             {
                 Background = HeaderBackground,
-                Height = 86,
                 Margin = new Thickness(0),
             };
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var textStack = new StackPanel
             {
-                Margin = new Thickness(28, 14, 16, 12),
+                Margin = new Thickness(20, 10, 12, 10),
                 VerticalAlignment = VerticalAlignment.Center,
             };
             textStack.Children.Add(new TextBlock
             {
                 Text = $"{_profile.Title} Sign-In",
-                FontSize = 25,
+                FontSize = 20,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = WpfBrushes.White,
             });
             _statusText.Text =
                 $"Sign in on {_profile.Title}'s secure page. OmniLibrary never reads or stores your password.";
-            _statusText.FontSize = 14;
+            _statusText.FontSize = 13;
             _statusText.Foreground = MutedForeground;
-            _statusText.Margin = new Thickness(0, 5, 0, 0);
+            _statusText.Margin = new Thickness(0, 4, 0, 0);
+            _statusText.TextWrapping = TextWrapping.Wrap;
             textStack.Children.Add(_statusText);
+            textStack.Children.Add(new TextBlock
+            {
+                Text = "Controller: D-pad move · A select · B back · X keyboard · Start confirm · LB/RB next field · View back to Steam",
+                FontSize = 12,
+                Foreground = MutedForeground,
+                Margin = new Thickness(0, 3, 0, 0),
+                TextWrapping = TextWrapping.Wrap,
+            });
             header.Children.Add(textStack);
 
+            _steamButton.Content = "Back to Steam";
+            _steamButton.FontSize = 15;
+            _steamButton.FontWeight = FontWeights.SemiBold;
+            _steamButton.Foreground = WpfBrushes.White;
+            _steamButton.Background = new SolidColorBrush(WpfColor.FromRgb(44, 52, 66));
+            _steamButton.BorderThickness = new Thickness(0);
+            _steamButton.Padding = new Thickness(18, 9, 18, 9);
+            _steamButton.Margin = new Thickness(8, 12, 4, 12);
+            _steamButton.VerticalAlignment = VerticalAlignment.Center;
+            _steamButton.ToolTip = "Keep this window open in the background and return to Big Picture.";
+            _steamButton.Click += (_, _) => SwitchToSteam();
+            Grid.SetColumn(_steamButton, 1);
+            header.Children.Add(_steamButton);
+
             _closeButton.Content = "Cancel";
-            _closeButton.FontSize = 16;
+            _closeButton.FontSize = 15;
             _closeButton.FontWeight = FontWeights.SemiBold;
             _closeButton.Foreground = WpfBrushes.White;
             _closeButton.Background = AccentBackground;
             _closeButton.BorderThickness = new Thickness(0);
-            _closeButton.Padding = new Thickness(26, 11, 26, 11);
-            _closeButton.Margin = new Thickness(12, 18, 24, 18);
-            _closeButton.MinWidth = 118;
+            _closeButton.Padding = new Thickness(22, 9, 22, 9);
+            _closeButton.Margin = new Thickness(8, 12, 18, 12);
+            _closeButton.MinWidth = 104;
+            _closeButton.VerticalAlignment = VerticalAlignment.Center;
             _closeButton.Click += (_, _) => Close();
-            Grid.SetColumn(_closeButton, 1);
+            Grid.SetColumn(_closeButton, 2);
             header.Children.Add(_closeButton);
 
             Grid.SetRow(header, 0);
@@ -298,7 +560,11 @@ internal static class OmniLibraryLoginRuntime
                 _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
                 _webView.CoreWebView2.WebResourceResponseReceived += OnWebResourceResponseReceived;
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
+                await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    OmniLibraryLoginGamepad.NavigationScript);
+                StartGamepad();
                 _webView.CoreWebView2.Navigate(_profile.LoginUrl);
+                FocusPage();
             }
             catch (Exception exception)
             {
@@ -317,6 +583,9 @@ internal static class OmniLibraryLoginRuntime
                 return;
             }
 
+            OmniLibraryLoginLog.Write(
+                _profile.StoreId,
+                $"Navigate {OmniLibraryLoginLog.Describe(uri)}{(e.IsRedirected ? " (redirect)" : string.Empty)}");
             if (IsRedirect(uri))
             {
                 if (!string.IsNullOrWhiteSpace(_profile.ExpectedState) &&
@@ -331,9 +600,14 @@ internal static class OmniLibraryLoginRuntime
                 var providerError = XboxLiveAuthService.ReadQueryValue(
                     uri,
                     "error_description");
+                if (string.IsNullOrWhiteSpace(providerError))
+                {
+                    providerError = XboxLiveAuthService.ReadQueryValue(uri, "error");
+                }
                 if (!string.IsNullOrWhiteSpace(providerError))
                 {
                     e.Cancel = true;
+                    OmniLibraryLoginLog.Write(_profile.StoreId, $"Provider returned an error: {providerError}");
                     ShowFailure(providerError);
                     return;
                 }
@@ -341,6 +615,7 @@ internal static class OmniLibraryLoginRuntime
                 if (!string.IsNullOrWhiteSpace(code))
                 {
                     e.Cancel = true;
+                    OmniLibraryLoginLog.Write(_profile.StoreId, $"Authorization code captured from the redirect URL ({code.Length} chars).");
                     _ = CompleteSignInAsync(code);
                 }
                 return;
@@ -349,12 +624,21 @@ internal static class OmniLibraryLoginRuntime
             if (_profile.IsTrustedNavigation is not null &&
                 !_profile.IsTrustedNavigation(uri))
             {
+                OmniLibraryLoginLog.Write(_profile.StoreId, $"Blocked untrusted navigation to {uri.Host}.");
                 e.Cancel = true;
             }
         }
 
         private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
         {
+            if (!e.IsSuccess || e.HttpStatusCode >= 400)
+            {
+                OmniLibraryLoginLog.Write(
+                    _profile.StoreId,
+                    $"Page load finished: success={e.IsSuccess}, HTTP {e.HttpStatusCode}, " +
+                    $"error={e.WebErrorStatus}, page={OmniLibraryLoginLog.Describe(_webView.Source)}");
+            }
+
             if (_completing || !e.IsSuccess || _webView.Source is not { } source || !IsRedirect(source))
             {
                 return;
@@ -381,9 +665,22 @@ internal static class OmniLibraryLoginRuntime
             object? sender,
             CoreWebView2WebResourceResponseReceivedEventArgs e)
         {
-            if (_completing ||
-                !Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var uri) ||
-                !IsRedirect(uri))
+            if (!Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var uri))
+            {
+                return;
+            }
+
+            // Store pages show failed API calls (HTTP 400 and friends) only
+            // as a short on-page message. Record which request failed.
+            if (e.Response.StatusCode >= 400 && _loggedHttpErrors < 80)
+            {
+                _loggedHttpErrors++;
+                OmniLibraryLoginLog.Write(
+                    _profile.StoreId,
+                    $"HTTP {e.Response.StatusCode} {e.Request.Method} {OmniLibraryLoginLog.Describe(uri)}");
+            }
+
+            if (_completing || !IsRedirect(uri))
             {
                 return;
             }
@@ -426,14 +723,15 @@ internal static class OmniLibraryLoginRuntime
             _completing = true;
             _closeButton.IsEnabled = false;
             _statusText.Text = $"Sign-in confirmed. Connecting {_profile.Title} to OmniLibrary…";
+            OmniLibraryLoginLog.Write(_profile.StoreId, "Redeeming the authorization code.");
             try
             {
                 // Close and Escape are disabled while the account is being
                 // connected. Bound that phase so a stalled helper download or
-                // network call can never leave this full-screen, top-most
-                // window stuck over Big Picture without a way out.
+                // network call can never leave the window without a way out.
                 await Task.Run(() => _profile.Authenticate(authorizationCode))
                     .WaitAsync(AuthenticationTimeout);
+                OmniLibraryLoginLog.Write(_profile.StoreId, "Account connected.");
                 if (!string.IsNullOrWhiteSpace(_profile.ExpectedState))
                 {
                     _webView.CoreWebView2.CookieManager.DeleteAllCookies();
@@ -461,6 +759,7 @@ internal static class OmniLibraryLoginRuntime
 
         private void ShowFailure(string message)
         {
+            OmniLibraryLoginLog.Write(_profile.StoreId, $"Sign-in failed: {message}");
             _statusText.Text = $"Sign-in failed: {message}";
             _statusText.Foreground = WpfBrushes.OrangeRed;
             _closeButton.Content = "Close";
@@ -538,4 +837,47 @@ internal static class OmniLibraryLoginRuntime
         Func<string, string> Authenticate,
         string ExpectedState = "",
         Func<Uri, bool>? IsTrustedNavigation = null);
+}
+
+/// <summary>
+/// data\omnilibrary-signin.log: what the sign-in window saw, so a failed
+/// sign-in ("HTTP 400") can be traced to the step and request that failed.
+/// Only hosts, paths, status codes and error texts are written; never query
+/// strings, codes, tokens or page content.
+/// </summary>
+internal static class OmniLibraryLoginLog
+{
+    private const long MaximumBytes = 512 * 1024;
+    private static readonly object Gate = new();
+
+    internal static string LogPath =>
+        Path.Combine(AppContext.BaseDirectory, "data", "omnilibrary-signin.log");
+
+    public static string Describe(Uri? uri) =>
+        uri is null ? "(none)" : $"{uri.Host}{uri.AbsolutePath}";
+
+    public static void Write(string storeId, string message)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                var path = LogPath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > MaximumBytes)
+                {
+                    File.Move(path, path + ".old", overwrite: true);
+                }
+
+                File.AppendAllText(
+                    path,
+                    $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff} [{Environment.ProcessId}] {storeId}: {message}{Environment.NewLine}");
+            }
+        }
+        catch
+        {
+            // Diagnostics never break sign-in.
+        }
+    }
 }

@@ -25,7 +25,10 @@ public sealed record SteamLoaderGeneralSettingsSnapshot(
     bool WindowsXboxModeConflict = false,
     // Xbox button opens Game Bar only in Xbox / Microsoft Store games, never
     // in Big Picture (GameBarControllerAutomationService).
-    bool GameBarControllerAutomation = true);
+    bool GameBarControllerAutomation = true,
+    // Optional Xbox full screen experience integration (TFS as Windows home
+    // app). Quick Access only offers it when Available is true.
+    SteamLoader.App.Services.XboxGamingHomeSnapshot? XboxGamingHome = null);
 
 public sealed record SteamLoaderPluginSettingsState(
     string Id,

@@ -361,6 +361,7 @@ public sealed class MainWindowViewModel : BindableBase
     public string AutostartMenuText => StartupMode switch
     {
         SteamLoaderRuntime.StartupModeTray => "Startup Mode: eTray",
+        SteamLoaderRuntime.StartupModeManual => "Startup Mode: Manual",
         _ => "Startup Mode: Console mode"
     };
 
@@ -1352,6 +1353,8 @@ public sealed class MainWindowViewModel : BindableBase
         {
             SteamLoaderRuntime.StartupModeTray =>
                 "eTray mode is active. Windows starts normally, then Tools for Steam runs from the tray, syncs launchers, and starts Steam in dev mode.",
+            SteamLoaderRuntime.StartupModeManual =>
+                "Manual mode is active. Windows never starts Tools for Steam and there is no tray icon. Start it yourself when you want it; it ends when Steam is closed.",
             _ => "Console mode is active. Explorer stays the Windows shell; Tools for Steam starts at sign-in, covers the desktop, opens Steam Big Picture, and hides the taskbar while Big Picture is up."
         };
     }

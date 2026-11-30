@@ -1,6 +1,6 @@
 (() => {
   const apiBase = "__STEAMLOADER_API_BASE__";
-  const version = 64;
+  const version = 68;
   const openRequestStorageKey = "ToolsForSteamArtworkOpenRequest";
   const inputStorageKey = "ToolsForSteamArtworkInput";
   const steamInputRelayStorageKey = "ToolsForSteamArtworkSteamInputRelay";
@@ -120,6 +120,9 @@
     lastLocalOpenRequestNonce: "",
     reactPatchInstalled: false,
     reactPatchRetryTimer: null,
+    reactPatchAwaitingVite: false,
+    viteContextMenuWatchCore: null,
+    viteContextMenuWatchCancel: null,
     reactPatchRetryDelay: 0,
     focusItems: [],
     focusIndex: 0,
@@ -157,6 +160,9 @@
     artworkSettingsLoaded: false,
     lastContextMenuContext: null,
     lastContextMenuContextAt: 0,
+    // Game of the context menu Steam rendered last (set by the
+    // LibraryContextMenu patch). Inner menu re-renders reuse it.
+    activeMenuContext: null,
     contextActivationCaptureInstalled: false,
     contextTrackingInstalled: false,
     contextTrackingHandler: null,
@@ -1695,12 +1701,24 @@
     return "";
   }
 
+  // Steam's Vite build (beta since 2026-11) has no webpack registry: the TFS
+  // core of this window lists the loaded chunks and watches element creation.
+  function getViteCore() {
+    const core = window.__tfs;
+    return core?.webpack && !getWebpackRequire() && core.webpack.isVite?.() ? core : null;
+  }
+
   function getSteamReact(runtimeRequire) {
     if (window.__steamToolsArtworkReact) {
       return window.__steamToolsArtworkReact;
     }
 
     if (!runtimeRequire?.m) {
+      const viteReact = getViteCore()?.React;
+      if (viteReact?.useState && viteReact?.cloneElement) {
+        window.__steamToolsArtworkReact = viteReact;
+        return viteReact;
+      }
       return null;
     }
 
@@ -2931,12 +2949,51 @@
     return items.find(isFocusableReactMenuTemplate) || items[beforeIndex];
   }
 
+  // App id stamped on TFS entries that an earlier pass added to this array.
+  function getTfsMenuItemsAppId(items) {
+    for (const item of Array.isArray(items) ? items : []) {
+      const props = item?.props;
+      if (!props || !String(item?.key || "").startsWith("tfs-")) continue;
+      for (const [name, value] of Object.entries(props)) {
+        if (name.startsWith("data-steamtools-") && name.endsWith("-app-id")) {
+          const appId = normalizeSteamAppId(value);
+          if (appId) return appId;
+        }
+      }
+    }
+    return 0;
+  }
+
+  // Context for a menu re-render that happens without LibraryContextMenu
+  // (inner menu class): the instance's own app id when it has one, else the
+  // game of the menu Steam rendered last.
+  function getInnerMenuContext(instance, rendered) {
+    const own = getArtworkContextFromReact(instance, rendered);
+    if (own?.appId) return own;
+    return state.activeMenuContext || own;
+  }
+
   function patchReactMenuItems(items, context) {
     // The game context menu is recognized by Steam's own handlers, never by
     // its labels: the Properties entry (also in the game page's options menu,
     // which has no Play entry) or the launch entry.
     const hasAppPropertiesItem = Array.isArray(items) && items.some(isAppPropertiesMenuItem);
     if (!hasAppPropertiesItem && !isOpeningAppContextMenu(items)) {
+      return false;
+    }
+
+    // Resolve the game first. A re-render that cannot tell the game (Steam's
+    // inner menu re-renders on every focus move in the Library, and Steam
+    // games carry no app id in that subtree) must keep the TFS entries it
+    // already has: removing them first left only the DOM fallback's
+    // "TFS Artworks..." row (2026-11-19).
+    const itemContext = getArtworkContextFromReact(null, items);
+    const resolvedContext = {
+      appId: itemContext.appId || getTfsMenuItemsAppId(items) || context?.appId || 0,
+      title: itemContext.title && itemContext.title !== "Selected Game" ? itemContext.title : context?.title || "Selected Game",
+    };
+
+    if (!resolvedContext.appId) {
       return false;
     }
 
@@ -2972,16 +3029,6 @@
 
     const template = getReactMenuItemTemplate(items, propertiesIndex);
     if (!template) {
-      return false;
-    }
-
-    const itemContext = getArtworkContextFromReact(null, items);
-    const resolvedContext = {
-      appId: itemContext.appId || context?.appId || 0,
-      title: itemContext.title && itemContext.title !== "Selected Game" ? itemContext.title : context?.title || "Selected Game",
-    };
-
-    if (!resolvedContext.appId) {
       return false;
     }
 
@@ -3134,7 +3181,7 @@
       prototype.render = function patchedArtworkInnerMenuRender(...args) {
         const rendered = originalRender.apply(this, args);
         try {
-          patchMenuRenderOutput(rendered, getArtworkContextFromReact(this, rendered) || context);
+          patchMenuRenderOutput(rendered, getInnerMenuContext(this, rendered));
         } catch (error) {
           console.warn("[Tools for Steam] Unable to patch inner artwork menu render.", error);
         }
@@ -3153,7 +3200,14 @@
         try {
           const nextChildren = nextProps?.children;
           if (Array.isArray(nextChildren)) {
-            patchReactMenuItems(nextChildren, context);
+            // This prototype patch is shared by every menu: the context it
+            // was installed with belongs to the first game ever opened.
+            // The whole children tree is patched, because current Steam
+            // keeps Properties in a nested Fragment. This is the only hook
+            // that sees MobX re-renders of the game menu (see
+            // installReactContextMenuPatch); the menu class is a MobX
+            // observer too, so its own render patch also runs only once.
+            patchReactElementTree(nextChildren, state.activeMenuContext || context);
           }
         } catch {
         }
@@ -3203,6 +3257,43 @@
     return true;
   }
 
+  // Steam's game menu is `function(props){const navigator=..., instance=...;
+  // return jsx(LibraryContextMenu, {navigator, instance, ...props})}` in both
+  // the webpack and the Vite build; the class keeps its m_hAppDetails field.
+  const libraryContextMenuWrapperPattern = /\{navigator:[\w$]+,instance:[\w$]+,\.\.\.[\w$]+\}/;
+
+  function isLibraryContextMenuWrapper(value) {
+    if (typeof value !== "function" || value.prototype?.render) {
+      return false;
+    }
+    const source = getFunctionSource(value);
+    return source.length < 600 && libraryContextMenuWrapperPattern.test(source);
+  }
+
+  function isLibraryContextMenuClass(value) {
+    if (typeof value !== "function" || typeof value.prototype?.render !== "function") {
+      return false;
+    }
+    try {
+      return Function.prototype.toString.call(value).includes("m_hAppDetails");
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveLibraryContextMenuWrapper(wrapper, runtimeRequire) {
+    try {
+      const element = withFakeReactDispatcher(runtimeRequire, () => wrapper({}));
+      if (typeof element?.type === "function" && element.type.prototype?.render) {
+        window.__steamToolsArtworkLibraryContextMenuType = element.type;
+        return element.type;
+      }
+    } catch (error) {
+      console.warn("[Tools for Steam] Unable to fake-render LibraryContextMenu.", error);
+    }
+    return null;
+  }
+
   function findLibraryContextMenuType(runtimeRequire) {
     if (window.__steamToolsArtworkLibraryContextMenuType) {
       return window.__steamToolsArtworkLibraryContextMenuType;
@@ -3212,8 +3303,12 @@
       return null;
     }
 
+    let signatureWrapper = null;
     for (const moduleId of Object.keys(runtimeRequire.m)) {
       const exportsList = getModuleExports(runtimeRequire, moduleId);
+      if (!signatureWrapper) {
+        signatureWrapper = exportsList.map(([, value]) => value).find(isLibraryContextMenuWrapper) || null;
+      }
       if (!exportsList.some(([, value]) => getFunctionSource(value).includes("().LibraryContextMenu"))) {
         continue;
       }
@@ -3226,18 +3321,42 @@
         continue;
       }
 
-      try {
-        const element = withFakeReactDispatcher(runtimeRequire, () => wrapper({}));
-        if (typeof element?.type === "function" && element.type.prototype?.render) {
-          window.__steamToolsArtworkLibraryContextMenuType = element.type;
-          return element.type;
-        }
-      } catch (error) {
-        console.warn("[Tools for Steam] Unable to fake-render LibraryContextMenu.", error);
+      const type = resolveLibraryContextMenuWrapper(wrapper, runtimeRequire);
+      if (type) {
+        return type;
       }
     }
 
-    return null;
+    // Steam renamed or moved the CSS class the module was found by: the
+    // wrapper's own shape still identifies it.
+    return signatureWrapper ? resolveLibraryContextMenuWrapper(signatureWrapper, runtimeRequire) : null;
+  }
+
+  /**
+   * Vite: LibraryContextMenu is local to Steam's main chunk and not exported.
+   * The core reports its type when Steam creates the first game menu element,
+   * before React renders it, so even that first menu gets the TFS entries.
+   */
+  function armViteContextMenuWatch() {
+    const core = getViteCore();
+    if (!core?.webpack?.watchElementTypes) {
+      return false;
+    }
+    if (state.viteContextMenuWatchCore === core) {
+      return true;
+    }
+    state.viteContextMenuWatchCancel?.();
+    state.viteContextMenuWatchCore = core;
+    state.viteContextMenuWatchCancel = core.webpack.watchElementTypes(
+      isLibraryContextMenuClass,
+      (type) => {
+        state.viteContextMenuWatchCancel = null;
+        window.__steamToolsArtworkLibraryContextMenuType = type;
+        installReactContextMenuPatch();
+      },
+      { label: "artwork-library-context-menu" },
+    );
+    return true;
   }
 
   function installReactContextMenuPatch() {
@@ -3250,25 +3369,40 @@
     const prototype = LibraryContextMenu?.prototype;
     if (!prototype?.render) {
       state.reactPatchInstalled = false;
+      // Vite: wait for the watcher instead of rescanning on a timer.
+      state.reactPatchAwaitingVite = !runtimeRequire && armViteContextMenuWatch();
       return state.reactPatchInstalled;
     }
+    state.reactPatchAwaitingVite = false;
 
     if ((prototype.render.__steamToolsArtworkPatchVersion || 0) >= version) {
       state.reactPatchInstalled = true;
       return true;
     }
 
-    const originalRender = prototype.render;
-    prototype.render = function patchedArtworkContextMenuRender(...args) {
-      const rendered = originalRender.apply(this, args);
+    const patchRendered = (instance, rendered) => {
       try {
-        const context = getArtworkContextFromReact(this, rendered);
+        const context = getArtworkContextFromReact(instance, rendered);
+        if (context?.appId) {
+          state.activeMenuContext = context;
+        }
         patchReturnedMenuComponent(rendered, context);
         patchMenuRenderOutput(rendered, context);
       } catch (error) {
         console.warn("[Tools for Steam] Unable to patch the Steam game context menu.", error);
       }
       return rendered;
+    };
+
+    // Only the FIRST render of a menu passes through this prototype patch:
+    // LibraryContextMenu is a MobX observer, whose first render defines a
+    // non-writable reactive `render` on the instance that calls Steam's
+    // original render. Later renders (e.g. the app details of a purchased
+    // Steam game arriving a moment after the menu opened) are patched in the
+    // inner menu class's shouldComponentUpdate (patchInnerMenuClass).
+    const originalRender = prototype.render;
+    prototype.render = function patchedArtworkContextMenuRender(...args) {
+      return patchRendered(this, originalRender.apply(this, args));
     };
     prototype.render.__steamToolsArtworkPatched = true;
     prototype.render.__steamToolsArtworkPatchVersion = version;
@@ -5912,6 +6046,12 @@
     removeOmniLibraryUninstallContextRows();
     removeOmniLibraryUninstallNotice();
     uninstallArtworkCatchAllInput();
+    try {
+      state.viteContextMenuWatchCancel?.();
+    } catch {
+    }
+    state.viteContextMenuWatchCancel = null;
+    state.viteContextMenuWatchCore = null;
 
     if (state.catchAllReleaseTimer) {
       window.clearTimeout(state.catchAllReleaseTimer);

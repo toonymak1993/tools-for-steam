@@ -12,6 +12,7 @@ public static class SteamLoaderPluginCatalog
         new("processes", "Processes", "Window switcher for visible app windows.", true),
         new("app-start", "Apps", "One-click launcher for installed Windows apps.", true),
         new("store-sync", "Store Sync", "Launcher sync, Steam shortcuts, artwork updates, and store collections.", true, false),
+        new("library-tabs", "Library Tabs", "Your own Library tabs with filters, and Steam's tabs hidden or in your order.", true),
         new("omnilibrary", "OmniLibrary", "Bring Xbox and Epic libraries into dedicated Steam tabs with download, play, and safe uninstall actions.", true, false),
         new("auto-sisr", "Auto SISR", "Starts SISR marker mode for selected non-Steam games.", true, false),
         new("curtain", "TFS Curtain", "Covers launchers and desktop transitions until the game is ready.", true),
@@ -25,6 +26,7 @@ public static class SteamLoaderPluginCatalog
         new("hltb", "HLTB", "HowLongToBeat game page estimates.", true),
         new("discord", "Discord", "See online friends and browse servers with presence counts.", true, false),
         new("themes", "CSSLoader", "Controller for local CSSLoader themes, presets, and backend tools.", true),
+        new("egpu", "eGPU", "External graphics over USB4, Thunderbolt or OcuLink: status, screen switch, safe disconnect and a GPU per game.", true),
         new("smart-home", "Homey", "Rooms, lights, moods, colors, and flows from Homey with a provider-neutral foundation.", true, false),
         new("power", "Power", "Recovery and power actions. This stays available for safety.", false),
         };

@@ -3393,6 +3393,22 @@ public sealed class StoreSyncService
         }
     }
 
+    public StoreSyncSnapshot SetUnifySteamAutoUpdate(string storeId, bool enabled)
+    {
+        var normalizedStoreId = (storeId ?? string.Empty).Trim().ToLowerInvariant();
+        if (!UnifySteamLauncher.SupportsInstallOptions(normalizedStoreId))
+        {
+            throw new InvalidOperationException("Automatic updates are available for Epic and GOG games.");
+        }
+
+        lock (_gate)
+        {
+            var configuration = _settingsStore.Update(latest =>
+                GetUnifySteamStoreConfiguration(latest, normalizedStoreId).AutoUpdateGames = enabled);
+            return BuildSnapshot(configuration);
+        }
+    }
+
     private void QueueOmniLibraryShortcutSync(
         string? storeId,
         IReadOnlyCollection<string>? addedGameIds = null,

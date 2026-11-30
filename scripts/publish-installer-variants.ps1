@@ -27,6 +27,13 @@ if ($LASTEXITCODE -ne 0) {
     throw "Handheld replacement runtime preparation failed."
 }
 
+# These variants are not Certum-signed, so the home app package is unsigned
+# too (Windows will not register it; the setting then reports the error).
+& (Join-Path $PSScriptRoot "build-gaming-home-package.ps1") -Unsigned
+if ($LASTEXITCODE -ne 0) {
+    throw "Building the Gaming Home package failed."
+}
+
 New-Item -ItemType Directory -Path $variantOutputDir -Force | Out-Null
 Get-ChildItem -LiteralPath $variantOutputDir -Filter '*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force
 

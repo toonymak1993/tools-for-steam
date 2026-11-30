@@ -107,11 +107,26 @@ public sealed class TrayIconController : IDisposable
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
     }
 
-    public void Initialize()
+    public void Initialize(bool visible = true)
     {
         ThrowIfDisposed();
-        UpdateTrayState();
-        _notifyIcon.Visible = true;
+        SetVisible(visible);
+    }
+
+    /// <summary>Manual startup mode runs without a tray icon.</summary>
+    public void SetVisible(bool visible)
+    {
+        if (_disposed || _notifyIcon.Visible == visible)
+        {
+            return;
+        }
+
+        if (visible)
+        {
+            UpdateTrayState();
+        }
+
+        _notifyIcon.Visible = visible;
     }
 
     public void Dispose()

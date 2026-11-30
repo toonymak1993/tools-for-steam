@@ -175,14 +175,35 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
     /// <summary>TFS section in Steam's Performance tab, served under <c>/api/perf-tab/</c>.</summary>
     public Infrastructure.PerfTab.PerfTabService? PerfTab { get; init; }
 
+    /// <summary>Lossless Scaling rows in Steam's Performance tab.</summary>
+    public Infrastructure.PerfTab.LosslessScalingService? LosslessScaling { get; init; }
+
     /// <summary>TFS rows in Steam's Quick Settings tab, served under <c>/api/quick-settings/</c>.</summary>
     public Infrastructure.PerfTab.QuickSettingsService? QuickSettings { get; init; }
+
+    /// <summary>Battery, temperatures, Wi-Fi and Bluetooth rows in Steam's Quick Access tabs, served under <c>/api/system-info/</c>.</summary>
+    internal SystemInfoServices? SystemInfo { get; init; }
 
     /// <summary>TFS Popups backend, served under <c>/api/popups/</c>.</summary>
     public Infrastructure.Popups.PopupService? Popups { get; init; }
 
     /// <summary>Discord Web input bridge, served under <c>/api/discord/web/</c>.</summary>
     public DiscordWebBridge? DiscordWeb { get; init; }
+
+    /// <summary>Windows startup apps page (Settings), served under <c>/api/startup-apps/</c>.</summary>
+    public Infrastructure.SystemTools.WindowsStartupAppsService? StartupApps { get; init; }
+
+    /// <summary>SaveOverlay foreground hand-off for Big Picture side menus, served under <c>/api/save-overlay/</c>.</summary>
+    public SaveOverlayService? SaveOverlay { get; init; }
+
+    /// <summary>eGPU page (USB4 / Thunderbolt / OcuLink), served under <c>/api/egpu/</c>.</summary>
+    public Infrastructure.Egpu.EgpuService? Egpu { get; init; }
+
+    /// <summary>Library Tabs layout file (data\library-tabs.json), served under <c>/api/library-tabs/</c>.</summary>
+    public string? LibraryTabsConfigPath { get; init; }
+
+    /// <summary>Persists the SaveOverlay on/off switch (tfs.json).</summary>
+    public Action<bool>? SetSaveOverlayEnabled { get; init; }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -494,12 +515,37 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                 return;
             }
 
+            if (await SystemInfoApiEndpoints.TryHandleAsync(request, response, SystemInfo, cancellationToken))
+            {
+                return;
+            }
+
+            if (await LosslessScalingApiEndpoints.TryHandleAsync(request, response, LosslessScaling, cancellationToken))
+            {
+                return;
+            }
+
             if (await PopupApiEndpoints.TryHandleAsync(request, response, Popups, cancellationToken))
             {
                 return;
             }
 
             if (await DiscordWebApiEndpoints.TryHandleAsync(request, response, DiscordWeb, cancellationToken))
+            {
+                return;
+            }
+
+            if (await StartupAppsApiEndpoints.TryHandleAsync(request, response, StartupApps, cancellationToken))
+            {
+                return;
+            }
+
+            if (await EgpuApiEndpoints.TryHandleAsync(request, response, Egpu, cancellationToken))
+            {
+                return;
+            }
+
+            if (await LibraryTabsApiEndpoints.TryHandleAsync(request, response, LibraryTabsConfigPath, cancellationToken))
             {
                 return;
             }
@@ -823,6 +869,49 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                     HttpStatusCode.OK,
                     _externalGameQuickAccessService.ReturnToGame(),
                     cancellationToken);
+                return;
+            }
+
+            if (SaveOverlay is not null &&
+                request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/save-overlay/claim")
+            {
+                _ = int.TryParse(request.QueryString["pid"], out var saveOverlayGamePid);
+                var claim = await SaveOverlay.ClaimAsync(
+                    request.QueryString["menu"],
+                    request.QueryString["reason"],
+                    cancellationToken,
+                    request.QueryString["target"],
+                    saveOverlayGamePid);
+                await WriteJsonAsync(response, HttpStatusCode.OK, claim, cancellationToken);
+                return;
+            }
+
+            if (SaveOverlay is not null &&
+                request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/save-overlay/state")
+            {
+                await WriteJsonAsync(response, HttpStatusCode.OK, SaveOverlay.GetState(), cancellationToken);
+                return;
+            }
+
+            if (SaveOverlay is not null &&
+                request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/save-overlay/settings")
+            {
+                var enabledValue = request.QueryString["enabled"];
+                if (!bool.TryParse(enabledValue, out var saveOverlayEnabled))
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadRequest,
+                        new { message = "Query parameter 'enabled' must be true or false." },
+                        cancellationToken);
+                    return;
+                }
+
+                SetSaveOverlayEnabled?.Invoke(saveOverlayEnabled);
+                await WriteJsonAsync(response, HttpStatusCode.OK, SaveOverlay.GetState(), cancellationToken);
                 return;
             }
 
@@ -2160,7 +2249,7 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                     await WriteJsonAsync(
                         response,
                         HttpStatusCode.BadRequest,
-                        new { message = "Tools for Steam supports Console Mode and eTray startup only. Shell Takeover and Xbox Mode were removed." },
+                        new { message = "Tools for Steam supports Console Mode, eTray and Manual startup only. Shell Takeover and Xbox Mode were removed." },
                         cancellationToken);
                     return;
                 }
@@ -2200,6 +2289,60 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                     settingsSnapshot,
                     "settings.state",
                     cancellationToken);
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/settings/xbox-gaming-home")
+            {
+                var payload = await JsonSerializer.DeserializeAsync<SetBooleanValueRequest>(
+                    request.InputStream,
+                    JsonOptions,
+                    cancellationToken);
+
+                if (payload is null)
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadRequest,
+                        new { message = "A boolean value is required." },
+                        cancellationToken);
+                    return;
+                }
+
+                SteamLoaderGeneralSettingsSnapshot settingsSnapshot;
+                try
+                {
+                    // Turning it on may wait for one administrator prompt
+                    // (Windows Developer Mode) and the package registration.
+                    settingsSnapshot = await _steamLoaderSettingsService.SetXboxGamingHomeEnabledAsync(
+                        payload.Value,
+                        cancellationToken);
+                }
+                catch (InvalidOperationException exception)
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.Conflict,
+                        new { message = exception.Message },
+                        cancellationToken);
+                    return;
+                }
+
+                await WriteJsonAndPublishAsync(
+                    response,
+                    HttpStatusCode.OK,
+                    settingsSnapshot,
+                    "settings.state",
+                    cancellationToken);
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/settings/xbox-gaming-home/windows-settings")
+            {
+                var settingsSnapshot = _steamLoaderSettingsService.OpenXboxGamingHomeWindowsSettings();
+                await WriteJsonAsync(response, HttpStatusCode.OK, settingsSnapshot, cancellationToken);
                 return;
             }
 
@@ -4316,6 +4459,34 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
             }
 
             if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/unifystore/stores/auto-update")
+            {
+                var payload = await JsonSerializer.DeserializeAsync<SetUnifyStoreAutoUpdateRequest>(
+                    request.InputStream,
+                    JsonOptions,
+                    cancellationToken);
+                if (payload is null ||
+                    !UnifySteamLauncher.SupportsInstallOptions((payload.StoreId ?? string.Empty).Trim().ToLowerInvariant()))
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadRequest,
+                        new { message = "Automatic updates are available for Epic and GOG games." },
+                        cancellationToken);
+                    return;
+                }
+
+                var storeSyncSnapshot = _storeSyncService.SetUnifySteamAutoUpdate(payload.StoreId, payload.Enabled);
+                await WriteJsonAndPublishAsync(
+                    response,
+                    HttpStatusCode.OK,
+                    storeSyncSnapshot,
+                    "store-sync.state",
+                    cancellationToken);
+                return;
+            }
+
+            if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
                 request.Url?.AbsolutePath == "/api/unifystore/restart-steam")
             {
                 await WriteJsonAsync(
@@ -4368,10 +4539,45 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                 return;
             }
 
+            if (request.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                request.Url?.AbsolutePath == "/api/unifystore/games/install-options")
+            {
+                var storeId = (request.QueryString["storeId"] ?? string.Empty).Trim().ToLowerInvariant();
+                var gameId = (request.QueryString["gameId"] ?? string.Empty).Trim();
+                if (!UnifySteamLauncher.SupportsInstallOptions(storeId) || !IsSafeUnifyStoreLaunchId(gameId))
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadRequest,
+                        new { message = "This game has no install options." },
+                        cancellationToken);
+                    return;
+                }
+
+                try
+                {
+                    // legendary/gogdl info take a few seconds: keep them off the listener thread.
+                    var options = await Task.Run(
+                        () => UnifySteamLauncher.GetInstallOptions(storeId, gameId),
+                        cancellationToken);
+                    await WriteJsonAsync(response, HttpStatusCode.OK, options, cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadGateway,
+                        new { message = exception.Message },
+                        cancellationToken);
+                }
+
+                return;
+            }
+
             if (request.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
                 request.Url?.AbsolutePath == "/api/unifystore/games/install")
             {
-                var payload = await JsonSerializer.DeserializeAsync<UnifyStoreLaunchRequest>(
+                var payload = await JsonSerializer.DeserializeAsync<UnifyStoreInstallRequest>(
                     request.InputStream,
                     JsonOptions,
                     cancellationToken);
@@ -4384,6 +4590,16 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
                         response,
                         HttpStatusCode.BadRequest,
                         new { message = "An OmniLibrary store ID and game ID are required." },
+                        cancellationToken);
+                    return;
+                }
+
+                if (!TrySaveUnifyStoreInstallChoice(payload, out var choiceError))
+                {
+                    await WriteJsonAsync(
+                        response,
+                        HttpStatusCode.BadRequest,
+                        new { message = choiceError },
                         cancellationToken);
                     return;
                 }
@@ -6362,7 +6578,7 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
             if (_omniLibraryLoginProcesses.TryGetValue(descriptor.Id, out var existing) &&
                 !existing.HasExited)
             {
-                OmniLibraryLoginRuntime.TryActivate(existing);
+                OmniLibraryLoginRuntime.TryActivate(existing, descriptor.Id);
                 return snapshot;
             }
 
@@ -7155,6 +7371,8 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
             ["/api/store-sync"] = "store-sync",
             ["/api/unifystore"] = "omnilibrary",
             ["/api/themes"] = "themes",
+            ["/api/egpu"] = "egpu",
+            ["/api/library-tabs"] = "library-tabs",
             ["/api/power"] = "power"
         };
 
@@ -7554,6 +7772,75 @@ public sealed class SteamLoaderApiServer : IAsyncDisposable
     private sealed record PluginStoreInputRequest(string Action, string Source);
 
     private sealed record UnifyStoreLaunchRequest(string StoreId, string GameId);
+
+    private sealed record SetUnifyStoreAutoUpdateRequest(string StoreId, bool Enabled);
+
+    /// <summary>
+    /// Starts the update of an installed Epic or GOG game for the automatic
+    /// updater, through the same checks as the game page's Update button.
+    /// </summary>
+    internal bool TryStartAutomaticUpdate(string storeId, string gameId, out string message)
+    {
+        return TryStartUnifyStoreInstall(storeId, gameId, out message);
+    }
+
+    /// <summary>Install request; the options come from the install page (Epic and GOG).</summary>
+    private sealed record UnifyStoreInstallRequest(
+        string StoreId,
+        string GameId,
+        string? InstallPath = null,
+        string? Language = null,
+        bool? IncludeDlc = null);
+
+    private static bool TrySaveUnifyStoreInstallChoice(UnifyStoreInstallRequest payload, out string error)
+    {
+        error = string.Empty;
+        if (payload.InstallPath is null && payload.Language is null && payload.IncludeDlc is null)
+        {
+            return true;
+        }
+
+        var storeId = payload.StoreId.Trim().ToLowerInvariant();
+        var gameId = payload.GameId.Trim();
+        if (!UnifySteamLauncher.SupportsInstallOptions(storeId) || !IsSafeUnifyStoreLaunchId(gameId))
+        {
+            error = "This game has no install options.";
+            return false;
+        }
+
+        var basePath = OmniLibraryInstallChoices.NormalizeBasePath(payload.InstallPath);
+        if (!string.IsNullOrWhiteSpace(payload.InstallPath) && string.IsNullOrWhiteSpace(basePath))
+        {
+            error = "The install location must be a folder on a local drive.";
+            return false;
+        }
+
+        var language = OmniLibraryInstallChoices.NormalizeLanguage(payload.Language);
+        if (!string.IsNullOrWhiteSpace(payload.Language) && string.IsNullOrWhiteSpace(language))
+        {
+            error = "The game language is invalid.";
+            return false;
+        }
+
+        // A download that already has files somewhere keeps its folder and
+        // language: switching them would orphan the files and restart it.
+        var previous = OmniLibraryInstallChoices.Get(storeId, gameId);
+        var status = UnifySteamDownloadStatusStore.Get(storeId, gameId).Status;
+        var hasPartialFiles =
+            (storeId == "gog-galaxy" && GogOperationJournal.Get(gameId) is not null) ||
+            status is "downloading" or "paused" or "reconnecting" or "failed" or "queued" or "preparing" or "finalizing";
+        if (previous is not null && hasPartialFiles)
+        {
+            basePath = previous.BasePath;
+            language = previous.Language;
+        }
+
+        OmniLibraryInstallChoices.Set(
+            storeId,
+            gameId,
+            new OmniLibraryInstallChoice(basePath, language, payload.IncludeDlc, DateTimeOffset.UtcNow));
+        return true;
+    }
 
     private sealed record UnifyStoreDownloadActionRequest(
         string StoreId,

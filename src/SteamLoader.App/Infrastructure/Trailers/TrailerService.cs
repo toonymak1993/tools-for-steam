@@ -17,17 +17,27 @@ public sealed class TrailerService
     private static readonly TimeSpan NoMatchRetryAfter = TimeSpan.FromDays(7);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(12);
 
+    private static readonly TimeSpan YoutubeStreamLifetime = TimeSpan.FromHours(2);
+    private static readonly TimeSpan YoutubeNoMatchRetryAfter = TimeSpan.FromDays(14);
+
     private readonly HttpClient _httpClient;
     private readonly TrailerSettingsStore _store;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly ITrailerYoutubeSource? _youtube;
     private readonly ConcurrentDictionary<uint, CachedMovies> _movieCache = new();
+    private readonly ConcurrentDictionary<string, CachedStreams> _streamCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task<IReadOnlyList<TrailerStoreSearchResult>>> _searches = new(StringComparer.Ordinal);
 
-    public TrailerService(HttpClient httpClient, TrailerSettingsStore store, Func<DateTimeOffset>? clock = null)
+    public TrailerService(
+        HttpClient httpClient,
+        TrailerSettingsStore store,
+        Func<DateTimeOffset>? clock = null,
+        ITrailerYoutubeSource? youtube = null)
     {
         _httpClient = httpClient;
         _store = store;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _youtube = youtube;
     }
 
     public TrailerGlobalSnapshot GetSettings() => ToGlobal(_store.Load());
@@ -42,6 +52,7 @@ public sealed class TrailerService
             if (update.MoveLogo is { } moveLogo) configuration.MoveLogo = moveLogo;
             if (update.StartWithSound is { } sound) configuration.StartWithSound = sound;
             if (update.MatchShortcuts is { } match) configuration.MatchShortcuts = match;
+            if (update.YoutubeFallback is { } youtube) configuration.YoutubeFallback = youtube;
         });
         return ToGlobal(configuration);
     }
@@ -88,13 +99,35 @@ public sealed class TrailerService
             matchSource = steamAppId > 0 ? "search" : "none";
         }
 
+        // Non-Steam games without a Steam trailer (no store page, or a page
+        // without videos) fall back to the game's official YouTube trailer.
+        var mayUseYoutube = isShortcut && overrides.SteamAppId is null && configuration.YoutubeFallback;
         if (steamAppId == 0)
         {
+            var youtube = mayUseYoutube
+                ? await GetYoutubeMovieAsync(cleanTitle, configuration, cancellationToken).ConfigureAwait(false)
+                : null;
+            if (youtube is not null)
+            {
+                return new TrailerGameSnapshot(appId, cleanTitle, isShortcut, enabled, 0, "youtube", youtube.Name, [youtube], youtube.Id,
+                    overrides, global, null);
+            }
+
             return new TrailerGameSnapshot(appId, cleanTitle, isShortcut, enabled, 0, matchSource, matchedName, [], null, overrides, global,
                 string.IsNullOrWhiteSpace(cleanTitle) ? "No title to search for." : "No matching Steam store page was found.");
         }
 
         var (movies, message) = await GetMoviesAsync(steamAppId, cancellationToken).ConfigureAwait(false);
+        if (movies.Count == 0 && mayUseYoutube)
+        {
+            var youtube = await GetYoutubeMovieAsync(cleanTitle, configuration, cancellationToken).ConfigureAwait(false);
+            if (youtube is not null)
+            {
+                return new TrailerGameSnapshot(appId, cleanTitle, isShortcut, enabled, steamAppId, "youtube", youtube.Name, [youtube], youtube.Id,
+                    overrides, global, null);
+            }
+        }
+
         var selected = SteamTrailerCatalog.PickMovie(movies, overrides.MovieId);
         return new TrailerGameSnapshot(
             appId,
@@ -224,6 +257,128 @@ public sealed class TrailerService
         }
     }
 
+    /// <summary>
+    /// The title's official YouTube trailer with fresh stream addresses, or
+    /// null (no YouTube support, nothing that looks like an official trailer,
+    /// YouTube unreachable). The video choice is remembered per title.
+    /// </summary>
+    private async Task<TrailerMovie?> GetYoutubeMovieAsync(
+        string title,
+        TrailerConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        var key = SteamTrailerCatalog.NormalizeTitle(title);
+        if (_youtube is null || key.Length < 2)
+        {
+            return null;
+        }
+
+        try
+        {
+            var remembered = configuration.YoutubeMatches.GetValueOrDefault(key);
+            string videoId;
+            string? videoTitle;
+            if (remembered is not null &&
+                (!string.IsNullOrEmpty(remembered.VideoId) || _clock() - remembered.CheckedAt < YoutubeNoMatchRetryAfter))
+            {
+                videoId = remembered.VideoId ?? string.Empty;
+                videoTitle = remembered.Title;
+            }
+            else
+            {
+                var results = await _youtube
+                    .SearchAsync($"{title} official trailer", 8, cancellationToken)
+                    .ConfigureAwait(false);
+                var best = PickYoutubeTrailer(title, results);
+                videoId = best?.VideoId ?? string.Empty;
+                videoTitle = best?.Title;
+                _store.Update(stored => stored.YoutubeMatches[key] = new TrailerYoutubeMatch
+                {
+                    VideoId = videoId,
+                    Title = videoTitle,
+                    CheckedAt = _clock(),
+                });
+            }
+
+            if (videoId.Length == 0)
+            {
+                return null;
+            }
+
+            var maxHeight = int.TryParse(configuration.Quality, NumberStyles.None, CultureInfo.InvariantCulture, out var height)
+                ? height
+                : 1080;
+            var streamKey = $"{videoId}:{maxHeight}";
+            if (!_streamCache.TryGetValue(streamKey, out var cached) || cached.ExpiresAt <= _clock())
+            {
+                var streams = await _youtube.ResolveStreamsAsync(videoId, maxHeight, cancellationToken).ConfigureAwait(false);
+                if (streams is null)
+                {
+                    return null;
+                }
+
+                cached = new CachedStreams(streams, _clock() + YoutubeStreamLifetime);
+                _streamCache[streamKey] = cached;
+            }
+
+            return new TrailerMovie(
+                YoutubeMovieId(videoId),
+                videoTitle ?? "YouTube trailer",
+                $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg",
+                string.Empty,
+                string.Empty,
+                true,
+                cached.Streams.VideoUrl,
+                cached.Streams.AudioUrl,
+                "youtube");
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // No YouTube support yet, offline or yt-dlp out of date: no trailer.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The search result that looks like the game's own trailer: "trailer" in
+    /// the name, a trailer's length, every significant title word present and
+    /// none of the usual fan content words. "Official" wins a tie.
+    /// </summary>
+    internal static Overture.OvertureSearchResult? PickYoutubeTrailer(
+        string gameTitle,
+        IReadOnlyList<Overture.OvertureSearchResult> results)
+    {
+        string[] rejected = ["reaction", "review", "walkthrough", "fan made", "fanmade", "concept", "parody", "mod ", "ranking", "explained", "vs "];
+        var words = SteamTrailerCatalog.NormalizeTitle(gameTitle)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(word => word.Length > 1)
+            .ToArray();
+        return results
+            .Where(result =>
+            {
+                var name = SteamTrailerCatalog.NormalizeTitle(result.Title);
+                var lower = result.Title.ToLowerInvariant();
+                return lower.Contains("trailer", StringComparison.Ordinal) &&
+                       !rejected.Any(word => lower.Contains(word, StringComparison.Ordinal)) &&
+                       (result.DurationSeconds is null or (>= 20 and <= 420)) &&
+                       words.All(word => name.Contains(word, StringComparison.Ordinal));
+            })
+            .OrderByDescending(result => result.Title.Contains("official", StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault();
+    }
+
+    internal static long YoutubeMovieId(string videoId)
+    {
+        // Negative, stable and never equal to a Steam movie id.
+        var hash = 17L;
+        foreach (var character in videoId)
+        {
+            hash = unchecked(hash * 31 + character);
+        }
+
+        return -Math.Abs(hash % 1_000_000_000_000L) - 1;
+    }
+
     private async Task<string> GetStringAsync(string url, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -245,7 +400,10 @@ public sealed class TrailerService
                 .Where(entry => entry.Value.Mode == "off")
                 .Select(entry => uint.Parse(entry.Key, CultureInfo.InvariantCulture))
                 .Order()
-                .ToArray());
+                .ToArray(),
+            configuration.YoutubeFallback);
 
     private sealed record CachedMovies(IReadOnlyList<TrailerMovie> Movies, string? Message, DateTimeOffset ExpiresAt);
+
+    private sealed record CachedStreams(TrailerStreams Streams, DateTimeOffset ExpiresAt);
 }

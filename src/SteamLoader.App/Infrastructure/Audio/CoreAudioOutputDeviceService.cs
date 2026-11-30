@@ -9,7 +9,12 @@ namespace SteamLoader.App.Infrastructure.Audio;
 
 public sealed class CoreAudioOutputDeviceService : IAudioOutputDeviceService, IDisposable
 {
-    private static readonly TimeSpan ControllerIdleTimeout = TimeSpan.FromSeconds(30);
+    // Opening a new CoreAudioController takes 2-5 s (it reads every audio endpoint), and the
+    // Quick Settings tab in Steam's QAM waited that long whenever it opened after a short pause.
+    // Keep the controller for a few minutes; the idle check also stops peak meter timers that
+    // AudioSwitcher starts for devices plugged in meanwhile (see DisableUnusedPeakMeterPolling).
+    private static readonly TimeSpan ControllerIdleTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan ControllerIdleCheckInterval = TimeSpan.FromSeconds(30);
     private static readonly FieldInfo? PeakTimerSubscriptionField = typeof(CoreAudioDevice).GetField(
         "_peakValueTimerSubscription",
         BindingFlags.Instance | BindingFlags.NonPublic);
@@ -539,7 +544,7 @@ public sealed class CoreAudioOutputDeviceService : IAudioOutputDeviceService, ID
                     null,
                     Timeout.InfiniteTimeSpan,
                     Timeout.InfiniteTimeSpan);
-                _controllerIdleTimer.Change(ControllerIdleTimeout, Timeout.InfiniteTimeSpan);
+                _controllerIdleTimer.Change(ControllerIdleCheckInterval, Timeout.InfiniteTimeSpan);
             }
         }
     }
@@ -598,8 +603,18 @@ public sealed class CoreAudioOutputDeviceService : IAudioOutputDeviceService, ID
             var idleFor = DateTimeOffset.UtcNow - _lastControllerUseUtc;
             if (idleFor < ControllerIdleTimeout)
             {
+                try
+                {
+                    DisableUnusedPeakMeterPolling(_controller);
+                }
+                catch
+                {
+                    // A timer callback must never throw; the next use tries again.
+                }
+
+                var remaining = ControllerIdleTimeout - idleFor;
                 _controllerIdleTimer?.Change(
-                    ControllerIdleTimeout - idleFor,
+                    remaining < ControllerIdleCheckInterval ? remaining : ControllerIdleCheckInterval,
                     Timeout.InfiniteTimeSpan);
                 return;
             }

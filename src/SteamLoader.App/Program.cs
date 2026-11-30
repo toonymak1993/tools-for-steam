@@ -24,7 +24,9 @@ public static class Program
             string.Equals(argument, SteamLoaderRuntime.LegacyShellBootstrapArgument, StringComparison.OrdinalIgnoreCase));
         var consoleStartRequested = args.Any(argument =>
             string.Equals(argument, SteamLoaderRuntime.ConsoleStartArgument, StringComparison.OrdinalIgnoreCase));
-        if (legacyShellLaunch || consoleStartRequested)
+        var xboxModeLaunch = args.Any(argument =>
+            string.Equals(argument, SteamLoaderRuntime.XboxModeArgument, StringComparison.OrdinalIgnoreCase));
+        if (legacyShellLaunch || consoleStartRequested || xboxModeLaunch)
         {
             // First line of every sign-in start, before anything that can fail,
             // so a start that dies early still leaves a trace.
@@ -44,6 +46,17 @@ public static class Program
         if (args.Any(argument => string.Equals(argument, SteamLoaderRuntime.RestoreXboxModeArgument, StringComparison.OrdinalIgnoreCase)))
         {
             return RestoreXboxMode();
+        }
+
+        if (args.Any(argument => string.Equals(argument, SteamLoaderRuntime.EnableGamingHomeDeveloperModeArgument, StringComparison.OrdinalIgnoreCase)))
+        {
+            if (!ElevatedHelperTaskService.IsCurrentProcessElevated())
+            {
+                Console.Error.WriteLine("Admin rights are required to turn Windows Developer Mode on.");
+                return 1;
+            }
+
+            return WindowsGamingHomePlatform.EnableDeveloperModeElevated();
         }
 
         if (args.Any(argument => string.Equals(argument, SteamLoaderRuntime.PrepareHandheldOemArgument, StringComparison.OrdinalIgnoreCase)))
@@ -133,6 +146,11 @@ public static class Program
                 args[lockScreenWallpaperIndex + 1],
                 args[lockScreenWallpaperIndex + 2],
                 args[lockScreenWallpaperIndex + 3]);
+        }
+
+        if (Infrastructure.SystemTools.WindowsStartupAppsElevatedWorker.TryParseArguments(args, out var startupAppsToken))
+        {
+            return Infrastructure.SystemTools.WindowsStartupAppsElevatedWorker.RunElevated(startupAppsToken);
         }
 
         var unifyInstallIndex = Array.FindIndex(args, argument =>
@@ -286,9 +304,21 @@ public static class Program
             return RemoveStartupIntegration();
         }
 
+        if (consoleStartRequested && !xboxModeLaunch && IsTfsXboxHomeAppStartingAtSignIn())
+        {
+            // Windows opens the Xbox full screen experience at sign-in with the
+            // TFS home app, which starts TFS itself (--xbox-mode). A second,
+            // competing console start would only fight it for the screen.
+            SteamStartupDiagnostics.Write(
+                "console start skipped: the Xbox full screen experience starts Tools for Steam as its home app");
+            return 0;
+        }
+
         using var appMutex = new Mutex(true, SteamLoaderRuntime.AppMutexName, out var ownsAppMutex);
         if (!ownsAppMutex)
         {
+            // Also the Xbox home button: TFS already runs, so Big Picture
+            // just comes back to the front.
             TryRequestSteamAttention();
             return 0;
         }
@@ -314,13 +344,30 @@ public static class Program
             SteamLoaderRuntime.LegacyShellLaunchArguments,
             Path.Combine(AppContext.BaseDirectory, "data", "tfs.json"));
         var settingsSnapshot = settingsService.EnsureDefaultConsoleModeEnabled();
+        if (consoleStartRequested && !xboxModeLaunch &&
+            SteamLoaderRuntime.IsManualStartupMode(settingsSnapshot.StartupMode))
+        {
+            // Manual mode: Windows must never start TFS. A sign-in task left
+            // over from Console Mode ends here without starting anything.
+            SteamStartupDiagnostics.Write(
+                "console start task fired in Manual mode; Tools for Steam only starts by hand");
+            return 0;
+        }
+
         var consoleStartMode = SteamLoaderRuntime.ShouldUseConsoleStart(
             consoleStartRequested,
             settingsSnapshot.StartupMode);
-        var consoleBootstrapMode = consoleStartMode;
+        // Started by the Xbox full screen experience (TFS home app): same splash
+        // and Big Picture hand-off as a console start, in every startup mode.
+        // Windows owns the screen there, so the taskbar cover is not needed.
+        var consoleBootstrapMode = consoleStartMode || xboxModeLaunch;
         SteamStartupDiagnostics.Write(
-            $"main startup mode={settingsSnapshot.StartupMode} consoleStart={consoleStartMode} " +
+            $"main startup mode={settingsSnapshot.StartupMode} consoleStart={consoleStartMode} xboxMode={xboxModeLaunch} " +
             $"legacyShellLaunch={legacyShellLaunch} disabledConflictingAutostarts={disabledStartupEntries}");
+        if (xboxModeLaunch)
+        {
+            EnsureNormalProcessPriority();
+        }
         if (consoleStartRequested && !consoleStartMode)
         {
             // A sign-in task from an earlier Console Mode: start like eTray and
@@ -402,6 +449,14 @@ public static class Program
         var releaseUpdateService = new ReleaseUpdateService();
         var supportBundleService = new SupportBundleService(shellService);
 
+        // A registered Xbox home app package follows TFS updates. Late and in
+        // the background, so it never competes with the start itself.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(45));
+            await XboxGamingHomeService.Shared.SyncRegisteredPackageAsync(executablePath, CancellationToken.None);
+        });
+
         var viewModel = new MainWindowViewModel(
             processManager,
             autostartService,
@@ -427,10 +482,18 @@ public static class Program
         };
 
         using var trayIconController = new TrayIconController(application, window, viewModel);
-        trayIconController.Initialize();
+        trayIconController.Initialize(
+            visible: !SteamLoaderRuntime.IsManualStartupMode(settingsSnapshot.StartupMode));
 
         application.Startup += async (_, _) =>
         {
+            StartManualModeMonitor(
+                settingsService,
+                processManager,
+                trayIconController,
+                window,
+                settingsSnapshot.StartupMode);
+
             if (viewModel.ShowStartupSplash)
             {
                 // Console Mode: Explorer is drawing the desktop right now. Cover
@@ -463,6 +526,108 @@ public static class Program
 
         application.MainWindow = window;
         return application.Run();
+    }
+
+    /// <summary>
+    /// Follows the saved startup mode while TFS runs: Manual hides the tray
+    /// icon and ends TFS (tray app and background host) once Steam is closed;
+    /// the other modes show the tray icon again.
+    /// </summary>
+    private static void StartManualModeMonitor(
+        SteamLoaderSettingsService settingsService,
+        SteamLoaderProcessManager processManager,
+        TrayIconController trayIconController,
+        MainWindow window,
+        string initialStartupMode)
+    {
+        var manualMode = SteamLoaderRuntime.IsManualStartupMode(initialStartupMode);
+        var tracker = new ManualModeSteamExitTracker(DateTime.UtcNow);
+        var shuttingDown = false;
+        var timer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(5)
+        };
+
+        timer.Tick += async (_, _) =>
+        {
+            if (shuttingDown)
+            {
+                return;
+            }
+
+            string startupMode;
+            try
+            {
+                startupMode = settingsService.GetStartupMode();
+            }
+            catch
+            {
+                return;
+            }
+
+            var nowManual = SteamLoaderRuntime.IsManualStartupMode(startupMode);
+            if (nowManual != manualMode)
+            {
+                manualMode = nowManual;
+                tracker.Reset(DateTime.UtcNow);
+                trayIconController.SetVisible(!nowManual);
+                SteamStartupDiagnostics.Write($"startup mode changed to {startupMode} while running; tray icon visible={!nowManual}");
+            }
+
+            if (!manualMode || !tracker.ShouldExit(IsSteamProcessRunning(), DateTime.UtcNow))
+            {
+                return;
+            }
+
+            shuttingDown = true;
+            timer.Stop();
+            SteamStartupDiagnostics.Write("Manual mode: Steam is closed; ending Tools for Steam");
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await processManager.StopAsync(timeout.Token);
+            }
+            catch (Exception exception)
+            {
+                SteamStartupDiagnostics.Write($"Manual mode: background host did not stop cleanly: {exception.Message}");
+            }
+
+            window.CloseFromTray();
+        };
+
+        timer.Start();
+    }
+
+    private static bool IsSteamProcessRunning()
+    {
+        var processes = System.Diagnostics.Process.GetProcessesByName("steam");
+        try
+        {
+            return processes.Length > 0;
+        }
+        finally
+        {
+            foreach (var process in processes)
+            {
+                process.Dispose();
+            }
+        }
+    }
+
+    private static bool IsTfsXboxHomeAppStartingAtSignIn()
+    {
+        try
+        {
+            var gamingHome = XboxGamingHomeService.Shared;
+            // Registry first (cheap); the package lookup only confirms that
+            // Windows can really start the home app.
+            return gamingHome.IsTfsHomeAppStartingAtSignIn() &&
+                gamingHome.GetSnapshot(refresh: true) is { Selected: true, StartsAtSignIn: true };
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static int _consoleStartSafetyNetInstalled;
@@ -552,6 +717,7 @@ public static class Program
                 SteamLoaderRuntime.LegacyShellLaunchArguments,
                 Path.Combine(AppContext.BaseDirectory, "data", "tfs.json"));
             settingsService.RemoveStartupIntegration();
+            new XboxGamingHomeService().RemoveForUninstall(executablePath);
             new WindowsShellVisibilityService().RestoreShellChrome();
             var consoleShellState = new ConsoleShellState();
             consoleShellState.ClearDesktopRequest();
@@ -689,7 +855,7 @@ public static class Program
     {
         if (!SteamLoaderSettingsService.IsSupportedStartupMode(mode))
         {
-            Console.Error.WriteLine($"Unsupported startup mode '{mode}'. Use console, shell or tray.");
+            Console.Error.WriteLine($"Unsupported startup mode '{mode}'. Use console, tray or manual.");
             return 2;
         }
 

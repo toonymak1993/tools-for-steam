@@ -47,7 +47,7 @@
     return;
   }
 
-  const stateVersion = "omnilibrary-store-tabs-v78-library-only-focus";
+  const stateVersion = "omnilibrary-store-tabs-v82-native-tabs-core";
   // TabMaster-style route tabs (every tab a real /library/tab/<id> route) are
   // off for now: in the live test LB/RB stopped moving between our tabs. The
   // v72 virtual navigation with the catch-all bumper handler is active again.
@@ -85,8 +85,11 @@
   // Tab Hero is OmniLibrary's tab manager. It never patches Steam itself: this
   // file is the single compositor for Steam's own tabs, OmniLibrary's store
   // and platform tabs, and Tab Hero's renames, order and filter tabs.
-  const tabHero = window.__steamLoaderTabHero;
+  // Tab Hero (TFS's TabMaster-style tab manager) was removed on 17.11.2026.
+  // A copy an older build left in this window must not come back.
+  const tabHero = null;
   const tabHeroCustomTabPrefix = "tabhero-";
+  const nativeStoreTabsOwnLibrary = true;
   const tabHeroFilterMarkerKey = "__steamLoaderTabHeroFilter";
   const tabHeroOriginalTitleKey = "__steamLoaderTabHeroOriginalTitle";
   const tabHeroFilterCacheMs = 2000;
@@ -370,6 +373,14 @@
     } catch (_) {}
     if (previousState) {
       previousState.returnFocusUnlisten = null;
+      if (previousState.returnFocusTimer) {
+        window.clearTimeout(previousState.returnFocusTimer);
+        previousState.returnFocusTimer = 0;
+      }
+      try {
+        previousState.returnFocusInputDetach?.();
+      } catch (_) {}
+      previousState.returnFocusInputDetach = null;
     }
     if (previousState?.patchTimer) {
       window.clearInterval(previousState.patchTimer);
@@ -817,7 +828,10 @@
   state.showUninstallNotice = showOmniLibraryUninstallNotice;
 
   function getEnabledStoreDefinitions() {
-    if (!state.pluginEnabled) {
+    // The store tabs are Steam's own Library tabs now (omnilibrary-tabs-core.js
+    // in the shared context). This compositor no longer adds or repairs tabs,
+    // and its inactive path removes tabs an older build injected.
+    if (nativeStoreTabsOwnLibrary || !state.pluginEnabled) {
       return [];
     }
     return storeDefinitions.filter((definition) =>
@@ -2852,7 +2866,9 @@
   }
 
   function navigateLibraryByDirection(direction) {
-    if (!isLibraryTabRuntimeEnabled() || !direction) {
+    // The tab row can still be in the DOM for a moment after B left the
+    // Library; a bumper then belongs to the page the player is on now.
+    if (!isLibraryTabRuntimeEnabled() || !direction || !isOnLibraryPage()) {
       return false;
     }
 
@@ -2982,7 +2998,9 @@
 
   function activateFocusedLibraryTab() {
     state.libraryDpadActivationTimer = 0;
-    if (!isLibraryTabRuntimeEnabled()) {
+    // Runs a task after a focusin on a tab. If the player has left the Library
+    // meanwhile, clicking the tab would replace their new route with it.
+    if (!isLibraryTabRuntimeEnabled() || !isOnLibraryPage()) {
       return false;
     }
 
@@ -3423,6 +3441,11 @@
   }
 
   function reconcileTabs(tabs) {
+    // Steam's tab list belongs to Steam (and the native store tabs) now; only
+    // tabs an older build spliced in are taken out again.
+    if (nativeStoreTabsOwnLibrary && !tabs.some((tab) => isInjectedXboxTab(tab))) {
+      return false;
+    }
     const merged = mergeXboxTab(tabs);
     if (tabsSignature(tabs) === tabsSignature(merged) && tabs.length === merged.length) {
       return false;
@@ -3699,6 +3722,13 @@
     }
 
     const wrapped = function (tabId, ...args) {
+      // Steam's onShowTab does history.replace("/library/tab/<id>"). Once the
+      // player has left the Library (Home, a game page), a late call from a
+      // TFS timer or the exiting tab row would replace that page and pull
+      // them back in. Drop it: the Library is not on screen any more.
+      if (!isOnLibraryPage()) {
+        return undefined;
+      }
       // Steam's tab row already includes the injected entry when it calculates
       // the next LB/RB target. The Library router does not know that custom id,
       // though, so it immediately reports a native fallback as active. Remember
@@ -4637,10 +4667,11 @@
   }
 
   // -------------------------------------------------------------------------
-  // Back from a game page: land on the same game, with focus, not at the top.
+  // Which page Big Picture shows. The "back from a game page lands on the
+  // same game" focus restore was removed on 2026-11-16 (Luis): it got in the
+  // way of leaving the Library. Older injected copies are unhooked through
+  // previousState at the top of this file.
   // -------------------------------------------------------------------------
-  const libraryTileSelector = "._1pwP4eeP1zQD7PEgmsep0W";
-
   function getMainWindowHistory() {
     for (const candidate of [window, window.opener]) {
       try {
@@ -4653,207 +4684,25 @@
     return null;
   }
 
-  function getReactFiberOf(element) {
-    const key = element && Object.keys(element).find((name) => name.startsWith("__reactFiber"));
-    return key ? element[key] : null;
+  // Steam's Home is /library/home and the game page /library/app/<id>, so a
+  // plain "/library/" test also matches pages the player has already moved
+  // on to. The Library page itself is /library or /library/tab/<id>.
+  function getMainWindowPath() {
+    return String(getMainWindowHistory()?.location?.pathname || "");
   }
 
-  function getTileAppId(element) {
-    let fiber = getReactFiberOf(element);
-    for (let depth = 0; fiber && depth < 6; depth += 1, fiber = fiber.return) {
-      const props = fiber.memoizedProps;
-      const appId = props?.app?.appid || props?.appid || props?.appOverview?.appid || props?.overview?.appid;
-      if (appId) {
-        return Number(appId);
-      }
-    }
-    return 0;
+  function isLibraryPagePath(path) {
+    return path === "/library" || /^\/library\/tab\//.test(String(path || ""));
   }
 
-  // Steam's Focusable keeps its navigation node in a ref; BTakeFocus() moves
-  // the gamepad focus there exactly like a D-pad move would.
-  function getTileNavNode(element) {
-    let fiber = getReactFiberOf(element);
-    for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
-      let hook = fiber.memoizedState;
-      for (let index = 0; hook && index < 30; index += 1, hook = hook.next) {
-        const node = hook.memoizedState?.current;
-        if (
-          node &&
-          node.m_element === element &&
-          (typeof node.BTakeFocus === "function" || typeof node.TakeFocus === "function")
-        ) {
-          return node;
-        }
-      }
-    }
-    return null;
+  // False only when the route is known and is not the Library page. Every
+  // TFS-initiated tab switch checks this first: Steam's onShowTab replaces the
+  // current route with /library/tab/<id>, so a late call after the player left
+  // (Home, a game page) would pull them straight back into the Library.
+  function isOnLibraryPage() {
+    const path = getMainWindowPath();
+    return !path || isLibraryPagePath(path);
   }
-
-  function takeTileFocus(node) {
-    if (typeof node?.BTakeFocus === "function") {
-      return node.BTakeFocus() !== false;
-    }
-    if (typeof node?.TakeFocus === "function") {
-      node.TakeFocus();
-      return true;
-    }
-    return false;
-  }
-
-  function findTileForApp(appId) {
-    // The hashed class is Steam's library tile; after a Steam update that
-    // renames it, fall back to every focusable element.
-    let candidates = document.querySelectorAll(libraryTileSelector);
-    if (!candidates.length) {
-      candidates = document.querySelectorAll(".Focusable");
-    }
-    for (const element of candidates) {
-      if (getTileAppId(element) === appId) {
-        return element;
-      }
-    }
-    return null;
-  }
-
-  function getScrollParent(element) {
-    for (let node = element?.parentElement; node; node = node.parentElement) {
-      const style = window.getComputedStyle(node);
-      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 4) {
-        return node;
-      }
-    }
-    return null;
-  }
-
-  function rememberLibraryReturn(appId, tabPath) {
-    const tile = findTileForApp(appId);
-    const scroller = getScrollParent(tile);
-    state.returnFocus = {
-      appId,
-      tabPath,
-      virtualTabId: state.virtualActiveTabId || "",
-      scrollTop: scroller ? scroller.scrollTop : null,
-      at: Date.now(),
-    };
-  }
-
-  function restoreLibraryReturn(target) {
-    if (!target?.appId) {
-      return;
-    }
-    if (state.returnFocusTimer) {
-      window.clearTimeout(state.returnFocusTimer);
-    }
-    const startedAt = Date.now();
-    let scrolled = false;
-    let confirmedAt = 0;
-    // Never fight the player: at most two focus moves, and only a short
-    // window after the first one in which Steam may still reset the grid.
-    let takes = 0;
-    const maxTakes = 2;
-    const settleWindowMs = 250;
-    const tick = () => {
-      state.returnFocusTimer = 0;
-      if (Date.now() - startedAt > 2500 || !/^\/library\//.test(getMainWindowHistory()?.location?.pathname || "")) {
-        return;
-      }
-      const tile = findTileForApp(target.appId);
-      if (!tile) {
-        // Long libraries render rows lazily: scroll back to where the game was.
-        const anyTile = document.querySelector(libraryTileSelector) || document.querySelector(".Focusable");
-        const scroller = getScrollParent(anyTile);
-        if (scroller && !scrolled && Number.isFinite(target.scrollTop)) {
-          scroller.scrollTop = target.scrollTop;
-          scrolled = true;
-        }
-        state.returnFocusTimer = window.setTimeout(tick, 40);
-        return;
-      }
-      const node = getTileNavNode(tile);
-      if (!node) {
-        state.returnFocusTimer = window.setTimeout(tick, 40);
-        return;
-      }
-      // BHasFocus is only reliable while Big Picture itself has OS focus.
-      const hasFocus = document.hasFocus()
-        ? (typeof node.BHasFocus === "function" ? node.BHasFocus() : tile.classList.contains("gpfocus"))
-        : confirmedAt > 0;
-      if (!hasFocus) {
-        if (takes >= maxTakes || (confirmedAt && Date.now() - confirmedAt > settleWindowMs)) {
-          // Focus left after it had settled: that was the player moving on.
-          return;
-        }
-        try {
-          if (!takeTileFocus(node)) {
-            state.returnFocusTimer = window.setTimeout(tick, 50);
-            return;
-          }
-        } catch (error) {
-          recordLibraryRuntimeError("Library return focus", error);
-          return;
-        }
-        takes += 1;
-        if (!document.hasFocus()) {
-          return;
-        }
-      } else if (!confirmedAt) {
-        confirmedAt = Date.now();
-      }
-      // Steam may reset the grid once more right after mounting; watch briefly.
-      if (!confirmedAt || Date.now() - confirmedAt < settleWindowMs) {
-        state.returnFocusTimer = window.setTimeout(tick, 50);
-      }
-    };
-    state.returnFocusTimer = window.setTimeout(tick, 30);
-  }
-
-  function installLibraryReturnFocus() {
-    if (state.returnFocusUnlisten) {
-      return;
-    }
-    const history = getMainWindowHistory();
-    if (!history) {
-      return;
-    }
-    let lastPath = history.location.pathname || "";
-    const listener = (update) => {
-      try {
-        const location = update?.location || update || history.location;
-        const path = String(location?.pathname || history.location.pathname || "");
-        const previousPath = lastPath;
-        lastPath = path;
-        const appMatch = path.match(/^\/library\/app\/(\d+)/);
-        // Library tabs only. Home keeps Steam's own behaviour (Luis 2026-11-11:
-        // restoring there made navigation jump back and forth).
-        if (appMatch && /^\/library\/tab\//.test(previousPath)) {
-          rememberLibraryReturn(Number(appMatch[1]), previousPath);
-          return;
-        }
-        const target = state.returnFocus;
-        if (
-          target &&
-          path === target.tabPath &&
-          /^\/library\/app\//.test(previousPath) &&
-          Date.now() - target.at < 6 * 60 * 60 * 1000
-        ) {
-          state.returnFocus = null;
-          restoreLibraryReturn(target);
-        } else if (target && !/^\/library\/app\//.test(path)) {
-          state.returnFocus = null;
-        }
-      } catch (error) {
-        recordLibraryRuntimeError("Library return tracking", error);
-      }
-    };
-    try {
-      state.returnFocusUnlisten = history.listen(listener);
-    } catch (error) {
-      recordLibraryRuntimeError("Library return tracking", error);
-    }
-  }
-
-  installLibraryReturnFocus();
 
   if (!state.visibilityHandler) {
     state.visibilityHandler = () => {

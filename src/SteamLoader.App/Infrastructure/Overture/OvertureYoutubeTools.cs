@@ -361,6 +361,54 @@ public sealed partial class OvertureYoutubeTools : IDisposable
         return full;
     }
 
+    /// <summary>
+    /// Direct stream addresses for playback (TFS Trailers): an H.264 video-only
+    /// stream up to <paramref name="maxHeight"/> plus the m4a audio stream, or
+    /// one muxed mp4 when YouTube offers no split pair. Addresses expire after
+    /// a few hours and only work from this PC. Nothing is downloaded.
+    /// </summary>
+    public async Task<(string VideoUrl, string AudioUrl)?> ResolveStreamsAsync(
+        string videoId,
+        int maxHeight,
+        CancellationToken cancellationToken)
+    {
+        if (!OvertureSettingsStore.IsValidVideoId(videoId))
+        {
+            throw new ArgumentException("Invalid video id.", nameof(videoId));
+        }
+
+        var height = Math.Clamp(maxHeight, 360, 1080).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var arguments = BaseArguments();
+        arguments.AddRange([
+            "--no-playlist",
+            "-f", $"bv*[vcodec^=avc1][height<={height}][ext=mp4]+ba[ext=m4a]/b[ext=mp4][height<={height}]/b[ext=mp4]",
+            "-g",
+            $"https://www.youtube.com/watch?v={videoId}"
+        ]);
+        var result = await RunAsync(arguments, SearchTimeout, cancellationToken).ConfigureAwait(false);
+        return ParseStreamUrls(result.ExitCode, result.Output);
+    }
+
+    /// <summary>yt-dlp -g prints one address per selected format: video first, then audio.</summary>
+    internal static (string VideoUrl, string AudioUrl)? ParseStreamUrls(int exitCode, string output)
+    {
+        if (exitCode != 0)
+        {
+            return null;
+        }
+
+        var urls = output
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => Uri.TryCreate(line, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
+            .ToArray();
+        return urls.Length switch
+        {
+            0 => null,
+            1 => (urls[0], string.Empty),
+            _ => (urls[0], urls[1]),
+        };
+    }
+
     private List<string> BaseArguments()
     {
         var arguments = new List<string> { "--ignore-config", "--no-warnings", "--encoding", "utf-8" };

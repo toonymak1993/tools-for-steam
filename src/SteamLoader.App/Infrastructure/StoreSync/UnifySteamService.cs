@@ -575,6 +575,9 @@ internal sealed class UnifySteamService
             GogGalaxyLaunchEnabled =
                 definition.Id.Equals("gog-galaxy", StringComparison.OrdinalIgnoreCase) &&
                 storeConfiguration.PreferGogGalaxyForLaunch,
+            AutoUpdateGames =
+                UnifySteamLauncher.SupportsInstallOptions(definition.Id) &&
+                storeConfiguration.AutoUpdateGames,
             AutoInstallEmulators = isRomLibrary && storeConfiguration.AutoInstallEmulators,
             ImportOrbitRoms = isRomLibrary && storeConfiguration.ImportOrbitRoms,
             ImportEmulatorLibraries = isRomLibrary && storeConfiguration.ImportEmulatorLibraries,
@@ -956,6 +959,7 @@ internal sealed class UnifySteamService
             RegistryValueName = game.RegistryValueName,
             ProcessNames = game.ProcessNames,
             HasInstallableAsset = game.HasInstallableAsset,
+            DlcAppNames = [.. game.DlcAppNames ?? []],
             RequiresAccountLink = game.RequiresAccountLink,
             RequiresExternalLauncher = game.RequiresExternalLauncher,
             RequiresEpicLauncherBridge = game.RequiresEpicLauncherBridge,
@@ -1060,6 +1064,7 @@ internal sealed class UnifySteamService
             RegistryValueName = game.RegistryValueName,
             ProcessNames = game.ProcessNames,
             HasInstallableAsset = game.HasInstallableAsset,
+            DlcAppNames = [.. game.DlcAppNames ?? []],
             RequiresAccountLink = game.RequiresAccountLink,
             RequiresExternalLauncher = game.RequiresExternalLauncher,
             RequiresEpicLauncherBridge = game.RequiresEpicLauncherBridge,
@@ -3602,6 +3607,7 @@ internal sealed class UnifySteamService
             RegistryValueName = game.RegistryValueName,
             ProcessNames = game.ProcessNames,
             HasInstallableAsset = game.HasInstallableAsset,
+            DlcAppNames = [.. game.DlcAppNames ?? []],
             RequiresAccountLink = game.RequiresAccountLink,
             RequiresExternalLauncher = game.RequiresExternalLauncher,
             RequiresEpicLauncherBridge = game.RequiresEpicLauncherBridge,
@@ -4062,6 +4068,7 @@ internal sealed class UnifySteamService
         }
 
         var games = new List<UnifySteamGameCacheEntry>();
+        var dlcByBaseCatalogId = CollectEpicTopLevelDlc(document.RootElement);
         foreach (var item in document.RootElement.EnumerateArray())
         {
             var appName = GetJsonString(item, "app_name");
@@ -4121,6 +4128,10 @@ internal sealed class UnifySteamService
                     GetEpicCustomAttribute(metadata, "ProcessNames"),
                     GetEpicCustomAttribute(metadata, "MainWindowProcessName")),
                 HasInstallableAsset = hasInstallableAsset,
+                DlcAppNames = GetEpicInstallableDlcAppNames(
+                    item,
+                    GetJsonString(metadata, "id"),
+                    dlcByBaseCatalogId),
                 RequiresAccountLink =
                     deliveryProvider is "ea-app" or "ubisoft-connect",
                 RequiresExternalLauncher = RequiresEpicExternalLauncher(
@@ -4157,6 +4168,81 @@ internal sealed class UnifySteamService
         return attribute.ValueKind == JsonValueKind.Object
             ? GetJsonString(attribute, "value")
             : GetJsonString(attributes, propertyName);
+    }
+
+    /// <summary>
+    /// Legendary's <c>list --json</c> nests owned DLC under its base game in
+    /// <c>dlcs</c>; older output also listed some DLC on the top level with a
+    /// <c>mainGameItem</c>. Only DLC with Windows files is installable.
+    /// </summary>
+    internal static List<string> GetEpicInstallableDlcAppNames(
+        JsonElement item,
+        string baseCatalogId,
+        IReadOnlyDictionary<string, List<string>> topLevelDlcByBaseCatalogId)
+    {
+        var names = new List<string>();
+        if (item.ValueKind == JsonValueKind.Object &&
+            item.TryGetProperty("dlcs", out var dlcs) &&
+            dlcs.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var dlc in dlcs.EnumerateArray())
+            {
+                var dlcAppName = GetJsonString(dlc, "app_name");
+                if (!string.IsNullOrWhiteSpace(dlcAppName) && HasEpicWindowsAsset(dlc))
+                {
+                    names.Add(dlcAppName);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseCatalogId) &&
+            topLevelDlcByBaseCatalogId.TryGetValue(baseCatalogId, out var topLevel))
+        {
+            names.AddRange(topLevel);
+        }
+
+        return names
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    internal static Dictionary<string, List<string>> CollectEpicTopLevelDlc(JsonElement library)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (library.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+
+        foreach (var item in library.EnumerateArray())
+        {
+            var appName = GetJsonString(item, "app_name");
+            if (string.IsNullOrWhiteSpace(appName) ||
+                !HasEpicWindowsAsset(item) ||
+                !item.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object ||
+                !metadata.TryGetProperty("mainGameItem", out var mainGameItem) ||
+                mainGameItem.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var baseCatalogId = GetJsonString(mainGameItem, "id");
+            if (string.IsNullOrWhiteSpace(baseCatalogId))
+            {
+                continue;
+            }
+
+            if (!result.TryGetValue(baseCatalogId, out var names))
+            {
+                names = [];
+                result[baseCatalogId] = names;
+            }
+
+            names.Add(appName);
+        }
+
+        return result;
     }
 
     private static bool HasEpicWindowsAsset(JsonElement item)
@@ -5047,7 +5133,8 @@ internal sealed class UnifySteamService
     private static string BuildGogAuthUrl()
     {
         return
-            $"https://auth.gog.com/auth?client_id={GogClientId}&redirect_uri={Uri.EscapeDataString(GogRedirectUri)}&response_type=code&layout=client2";
+            // layout=galaxy: the login form GOG Galaxy, Heroic and ORBIT use.
+            $"https://auth.gog.com/auth?client_id={GogClientId}&redirect_uri={Uri.EscapeDataString(GogRedirectUri)}&response_type=code&layout=galaxy";
     }
 
     private static EpicCredential ExchangeEpicAuthorizationCode(string authCode)

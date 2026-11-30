@@ -1,60 +1,46 @@
 using System.Diagnostics;
-using SteamLoader.App.Infrastructure.Performance;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace SteamLoader.App.Infrastructure.Handheld;
 
+/// <summary>A running process that belongs to an app profile ("exe:" key).</summary>
+internal sealed record RunningProfileExecutable(int ProcessId, string ExecutablePath);
+
+/// <summary>
+/// Finds the game whose profile should be in effect. Only a game's launch counts, never the
+/// foreground window: switching windows (alt-tab, the QAM, a browser) must not touch the TDP.
+/// Steam games (and non-Steam shortcuts) come from Steam's own launch log; apps the user added
+/// a profile for by hand count while their process runs. A detected game stays the current
+/// game until its process exits.
+/// </summary>
 internal sealed class HybridGameProcessMonitor
 {
     private readonly SteamGameProcessMonitor? _steamMonitor;
-    private readonly Func<ForegroundTargetCandidate?> _resolveForegroundTarget;
+    private readonly Func<IReadOnlyList<HandheldGameTdpProfile>> _executableProfiles;
+    private readonly Func<IReadOnlyCollection<string>, IReadOnlyList<RunningProfileExecutable>> _findRunning;
     private readonly Func<int, bool> _isProcessAlive;
-    private HandheldRunningGame? _lastNonSteamGame;
+    private HandheldRunningGame? _lastProfileApp;
 
-    private readonly Func<ForegroundTargetCandidate, bool> _isFullscreen;
-
-    // Desktop apps that open big windows but are never games (game profiles must not follow them).
-    private static readonly HashSet<string> NonGameProcesses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "arc",
-        "Claude", "ChatGPT", "Discord", "Spotify", "Teams", "ms-teams", "slack", "Zoom", "Telegram", "WhatsApp",
-        "SnippingTool", "ScreenSketch", "notepad", "Notepad", "mspaint", "SystemSettings", "Taskmgr", "mmc",
-        "WINWORD", "EXCEL", "POWERPNT", "OUTLOOK", "olk", "ONENOTE", "Acrobat", "AcroRd32",
-        "obs64", "vlc", "Photos", "Microsoft.Photos", "Video.UI", "devenv", "rider64", "idea64", "cmd", "conhost",
-        "AYASpace", "ArmouryCrate", "LegionSpace", "Playnite.DesktopApp", "Playnite.FullscreenApp",
-        "EpicGamesLauncher", "GalaxyClient", "EADesktop", "UbisoftConnect", "Battle.net", "XboxPcApp", "GameBar",
-    };
-
-    // Install folders of game stores: anything started from here counts even when windowed.
-    private static readonly string[] GameFolderMarkers =
-    [
-        @"\steamapps\common\", @"\XboxGames\", @"\Epic Games\", @"\GOG Galaxy\Games\", @"\GOG Games\",
-        @"\EA Games\", @"\Ubisoft Game Launcher\games\", @"\Battle.net\", @"\Riot Games\",
-    ];
-
-    private readonly Func<string, bool> _hasProfile;
-
-    public HybridGameProcessMonitor(string? steamRootPath, Func<string, bool>? hasProfile = null)
+    public HybridGameProcessMonitor(string? steamRootPath, Func<IReadOnlyList<HandheldGameTdpProfile>>? executableProfiles = null)
         : this(
             string.IsNullOrWhiteSpace(steamRootPath) ? null : new SteamGameProcessMonitor(steamRootPath),
-            PerformanceForegroundTargetResolver.TryResolve,
-            IsProcessAlive,
-            IsFullscreenWindow,
-            hasProfile)
+            executableProfiles ?? (() => []),
+            FindRunningExecutables,
+            IsProcessAlive)
     {
     }
 
     internal HybridGameProcessMonitor(
         SteamGameProcessMonitor? steamMonitor,
-        Func<ForegroundTargetCandidate?> resolveForegroundTarget,
-        Func<int, bool> isProcessAlive,
-        Func<ForegroundTargetCandidate, bool>? isFullscreen = null,
-        Func<string, bool>? hasProfile = null)
+        Func<IReadOnlyList<HandheldGameTdpProfile>> executableProfiles,
+        Func<IReadOnlyCollection<string>, IReadOnlyList<RunningProfileExecutable>> findRunning,
+        Func<int, bool> isProcessAlive)
     {
         _steamMonitor = steamMonitor;
-        _resolveForegroundTarget = resolveForegroundTarget;
+        _executableProfiles = executableProfiles;
+        _findRunning = findRunning;
         _isProcessAlive = isProcessAlive;
-        _isFullscreen = isFullscreen ?? (_ => true);
-        _hasProfile = hasProfile ?? (_ => false);
     }
 
     /// <summary>Profile key of an executable, shared by the monitor and "add profile".</summary>
@@ -64,137 +50,135 @@ internal sealed class HybridGameProcessMonitor
         return string.IsNullOrWhiteSpace(normalized) ? string.Empty : $"exe:{normalized.ToLowerInvariant()}";
     }
 
-    /// <summary>
-    /// A non-Steam foreground window is treated as a game when it was started from a game
-    /// store folder, or when it fills its monitor and is not a known desktop app.
-    /// </summary>
-    internal static bool LooksLikeGame(ForegroundTargetCandidate target, Func<ForegroundTargetCandidate, bool> isFullscreen)
-    {
-        if (NonGameProcesses.Contains(target.ProcessName))
-        {
-            return false;
-        }
-
-        var path = target.ExecutablePath ?? string.Empty;
-        if (GameFolderMarkers.Any(marker => path.Contains(marker, StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        if (!string.IsNullOrEmpty(windows) && path.StartsWith(windows, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return isFullscreen(target);
-    }
-
-    private static bool IsFullscreenWindow(ForegroundTargetCandidate target)
-    {
-        var text = target.WindowHandle?.StartsWith("0x", StringComparison.OrdinalIgnoreCase) == true
-            ? target.WindowHandle[2..]
-            : target.WindowHandle;
-        if (!long.TryParse(text, System.Globalization.NumberStyles.HexNumber, null, out var raw) || raw == 0)
-        {
-            return false;
-        }
-
-        var handle = new IntPtr(raw);
-        if (!GetWindowRect(handle, out var window))
-        {
-            return false;
-        }
-
-        var monitor = MonitorFromWindow(handle, 2 /* MONITOR_DEFAULTTONEAREST */);
-        var info = new MonitorInfo { Size = System.Runtime.InteropServices.Marshal.SizeOf<MonitorInfo>() };
-        if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
-        {
-            return false;
-        }
-
-        // Borderless and exclusive fullscreen both cover the whole monitor.
-        return window.Left <= info.Monitor.Left && window.Top <= info.Monitor.Top &&
-            window.Right >= info.Monitor.Right && window.Bottom >= info.Monitor.Bottom;
-    }
-
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    private struct NativeRect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    private struct MonitorInfo
-    {
-        public int Size;
-        public NativeRect Monitor;
-        public NativeRect Work;
-        public uint Flags;
-    }
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
-
     public HandheldRunningGame? Poll()
     {
         var steamGame = _steamMonitor?.Poll();
         if (steamGame is not null)
         {
-            _lastNonSteamGame = null;
+            _lastProfileApp = null;
             return steamGame;
         }
 
-        var foregroundTarget = _resolveForegroundTarget();
-        // Apps the user added a profile for by hand count even when they don't look like games.
-        if (foregroundTarget is not null &&
-            (LooksLikeGame(foregroundTarget, _isFullscreen) || _hasProfile(KeyForExecutable(foregroundTarget.ExecutablePath))))
+        // Once a profiled app was started it stays the game until it exits.
+        if (_lastProfileApp is not null && _isProcessAlive(_lastProfileApp.ProcessId))
         {
-            var executablePath = NormalizeExecutablePath(foregroundTarget.ExecutablePath);
-            if (!string.IsNullOrWhiteSpace(executablePath))
+            return _lastProfileApp;
+        }
+
+        _lastProfileApp = FindStartedProfileApp();
+        return _lastProfileApp;
+    }
+
+    private HandheldRunningGame? FindStartedProfileApp()
+    {
+        var profiles = new Dictionary<string, HandheldGameTdpProfile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var profile in _executableProfiles())
+        {
+            var path = ProfileExecutablePath(profile);
+            if (path.Length > 0)
             {
-                _lastNonSteamGame = new HandheldRunningGame(
-                    $"exe:{executablePath.ToLowerInvariant()}",
-                    string.Empty,
-                    ResolveTitle(foregroundTarget),
-                    executablePath,
-                    foregroundTarget.ProcessId);
-                return _lastNonSteamGame;
+                profiles.TryAdd(KeyForExecutable(path), profile with { ExecutablePath = path });
             }
         }
 
-        if (_lastNonSteamGame is not null && _isProcessAlive(_lastNonSteamGame.ProcessId))
+        if (profiles.Count == 0)
         {
-            return _lastNonSteamGame;
+            return null;
         }
 
-        _lastNonSteamGame = null;
+        var paths = profiles.Values.Select(profile => profile.ExecutablePath).ToArray();
+        foreach (var running in _findRunning(paths))
+        {
+            if (profiles.TryGetValue(KeyForExecutable(running.ExecutablePath), out var profile))
+            {
+                var title = string.IsNullOrWhiteSpace(profile.Title)
+                    ? Path.GetFileNameWithoutExtension(profile.ExecutablePath)
+                    : profile.Title.Trim();
+                return new HandheldRunningGame(profile.Key, string.Empty, title, profile.ExecutablePath, running.ProcessId);
+            }
+        }
+
         return null;
     }
 
-    private static string ResolveTitle(ForegroundTargetCandidate target) =>
-        string.IsNullOrWhiteSpace(target.WindowTitle)
-            ? Path.GetFileNameWithoutExtension(target.ExecutablePath)
-            : target.WindowTitle.Trim();
+    private static string ProfileExecutablePath(HandheldGameTdpProfile profile)
+    {
+        if (!profile.Key.StartsWith("exe:", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        var path = string.IsNullOrWhiteSpace(profile.ExecutablePath) ? profile.Key["exe:".Length..] : profile.ExecutablePath;
+        return NormalizeExecutablePath(path);
+    }
 
     private static string NormalizeExecutablePath(string path)
     {
         try
         {
-            return Path.GetFullPath(path.Trim());
+            return string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetFullPath(path.Trim().Trim('"'));
         }
         catch
         {
             return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Running processes started from one of the given executables. Only processes whose name
+    /// matches a profiled exe are opened, so the scan stays cheap.
+    /// </summary>
+    private static IReadOnlyList<RunningProfileExecutable> FindRunningExecutables(IReadOnlyCollection<string> executablePaths)
+    {
+        var names = executablePaths
+            .Select(path => Path.GetFileNameWithoutExtension(path))
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var found = new List<RunningProfileExecutable>();
+        foreach (var process in Process.GetProcesses())
+        {
+            using (process)
+            {
+                try
+                {
+                    if (!names.Contains(process.ProcessName))
+                    {
+                        continue;
+                    }
+
+                    var path = QueryExecutablePath((uint)process.Id);
+                    if (path.Length > 0)
+                    {
+                        found.Add(new RunningProfileExecutable(process.Id, path));
+                    }
+                }
+                catch
+                {
+                    // A process that exits while we look at it is simply skipped.
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static string QueryExecutablePath(uint processId)
+    {
+        var process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (process == IntPtr.Zero)
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var builder = new StringBuilder(1024);
+            var size = builder.Capacity;
+            return QueryFullProcessImageNameW(process, 0, builder, ref size) ? builder.ToString(0, size) : string.Empty;
+        }
+        finally
+        {
+            CloseHandle(process);
         }
     }
 
@@ -210,4 +194,15 @@ internal sealed class HybridGameProcessMonitor
             return false;
         }
     }
+
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder name, ref int size);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
 }

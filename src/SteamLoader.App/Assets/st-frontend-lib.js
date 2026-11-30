@@ -1,6 +1,6 @@
 (() => {
   // Bump on every change: an older copy in a Steam window keeps running otherwise.
-  const libVersion = 58;
+  const libVersion = 59;
   const existing = window.STFrontendLib;
   if (existing?.version >= libVersion) {
     return;
@@ -287,7 +287,12 @@
     localRegistryState.lastRefreshIso = new Date().toISOString();
 
     const runtimeRequire = getCurrentContextRuntimeRequire();
-    localRegistryState.runtimeReady = Boolean(runtimeRequire);
+    const viteModules = runtimeRequire?.m ? null : getViteCoreModules();
+    localRegistryState.runtimeReady = Boolean(runtimeRequire) || Boolean(viteModules?.length);
+
+    if (!runtimeRequire?.m && viteModules?.length) {
+      return refreshLocalRegistryFromModules(viteModules);
+    }
 
     if (!runtimeRequire?.m) {
       localRegistryState.moduleCount = 0;
@@ -339,6 +344,73 @@
       ]),
     );
 
+    return describeLocalRegistry();
+  }
+
+  // Steam's Vite build (beta since 2026-11) has no webpack registry. The TFS
+  // core (this window's or the shared context's) lists the loaded chunks as
+  // { id, exports } modules; only used there, webpack keeps the path above.
+  function getViteCoreModules() {
+    for (const candidate of [window, window.opener]) {
+      try {
+        const core = candidate?.__tfs;
+        if (core?.moduleSystem !== "vite" || typeof core.webpack?.getModules !== "function") {
+          continue;
+        }
+        const modules = core.webpack.getModules();
+        if (Array.isArray(modules) && modules.length) {
+          return modules;
+        }
+      } catch {
+        // a closed or foreign opener
+      }
+    }
+    return null;
+  }
+
+  function refreshLocalRegistryFromModules(modules) {
+    const matches = new Map(localComponentDefinitions.map((definition) => [definition.id, null]));
+    localRegistryState.moduleCount = modules.length;
+
+    for (const { id: moduleId, exports: exportsObject } of modules) {
+      let entries;
+      try {
+        entries = exportsObject && typeof exportsObject === "object"
+          ? Object.entries(exportsObject)
+          : [["default", exportsObject]];
+      } catch {
+        continue;
+      }
+      for (const [exportKey, value] of entries) {
+        if (!value) {
+          continue;
+        }
+        for (const definition of localComponentDefinitions) {
+          if (!matchesLocalDefinition(definition, exportKey, value)) {
+            continue;
+          }
+          const match = {
+            moduleId,
+            exportKey,
+            type: typeof value,
+            name: getTypeName(value),
+            score: scoreLocalMatch(definition, exportKey, value),
+            value,
+          };
+          const current = matches.get(definition.id);
+          if (!current || match.score > current.score) {
+            matches.set(definition.id, match);
+          }
+        }
+      }
+    }
+
+    localRegistryState.components = Object.fromEntries(
+      localComponentDefinitions.map((definition) => [
+        definition.id,
+        createLocalComponentState(definition, matches.get(definition.id)),
+      ]),
+    );
     return describeLocalRegistry();
   }
 

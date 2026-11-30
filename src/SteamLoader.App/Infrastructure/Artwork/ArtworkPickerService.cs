@@ -34,6 +34,12 @@ public sealed class ArtworkPickerService
 
     public SteamGridDbManualArtworkService SteamGridDb => _steamGridDb;
 
+    /// <summary>The store's own artwork for OmniLibrary games (set by the host).</summary>
+    public StoreArtworkCatalog? StoreArtwork { get; init; }
+
+    /// <summary>OmniLibrary game behind a shortcut app id: store, store game id, current cover.</summary>
+    public Func<long, (string StoreId, string GameId, string ImageUrl)?>? ResolveOmniLibraryGame { get; init; }
+
     public async Task<ArtworkPickerGame> GetGameAsync(long appId, string? title, bool isShortcut, CancellationToken cancellationToken)
     {
         var cleanTitle = (title ?? string.Empty).Trim();
@@ -59,8 +65,13 @@ public sealed class ArtworkPickerService
 
         var gameTask = ResolveSteamGridDbGameAsync(appId, cleanTitle, steamAppId, cancellationToken);
         var officialTask = _official.GetAsync(steamAppId, cancellationToken);
+        var omniLibraryGame = isShortcut ? ResolveOmniLibraryGame?.Invoke(appId) : null;
+        var storeTask = omniLibraryGame is { } owner && StoreArtwork is not null
+            ? StoreArtwork.GetAsync(owner.StoreId, owner.GameId, owner.ImageUrl, cancellationToken)
+            : Task.FromResult(StoreArtworkCatalog.Empty);
         var (game, match) = await gameTask;
         var official = await officialTask;
+        var storeArtwork = await storeTask;
         return new ArtworkPickerGame(
             appId,
             cleanTitle,
@@ -71,7 +82,9 @@ public sealed class ArtworkPickerService
             game?.Verified ?? false,
             match,
             _steamGridDb.IsApiKeyConfigured(),
-            official);
+            official,
+            storeArtwork,
+            omniLibraryGame is { } storeOwner ? StoreArtworkCatalog.StoreLabel(storeOwner.StoreId) : string.Empty);
     }
 
     /// <summary>Remembers (or with 0 forgets) the SteamGridDB game chosen on the page.</summary>

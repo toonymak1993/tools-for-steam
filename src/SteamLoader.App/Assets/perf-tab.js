@@ -11,7 +11,8 @@
 // Inspired by Playhub Quick Settings (MIT, LoZazaMastro); independent code.
 (() => {
   // 16: internal/external screen rows in Steam's Quick Settings (was the Display plugin).
-  const version = 16;
+  // 17: Quick Settings rows render at once from the last known state (no wait for the backend).
+  const version = 18;
 
   // -----------------------------------------------------------------------
   // Pure helpers (tests: window.__tfsPerfTabTestHooks)
@@ -153,7 +154,58 @@
     };
   }
 
+  /**
+   * Last answer of a state endpoint, kept in memory and in localStorage, so a panel can show
+   * its rows on the first frame and update them once the server answers. The Quick Settings
+   * state can take seconds when the backend has to open Windows' audio devices again.
+   */
+  function createStateCache(key, storage) {
+    let value = null;
+    let serialized = null;
+    let loaded = false;
+    return {
+      read() {
+        if (!loaded) {
+          loaded = true;
+          try {
+            const raw = storage?.getItem(key);
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (parsed && typeof parsed === "object") { value = parsed; serialized = raw; }
+          } catch {}
+        }
+        return value;
+      },
+      remember(next) {
+        if (!next || typeof next !== "object") return next;
+        loaded = true;
+        value = next;
+        try {
+          const raw = JSON.stringify(next);
+          if (raw !== serialized) { serialized = raw; storage?.setItem(key, raw); }
+        } catch {}
+        return next;
+      },
+    };
+  }
+
   /** Index of the value in the list, or the nearest one. */
+  // Lossless Scaling frame generation notches: off, fixed X2-X4, adaptive.
+  const losslessFrameChoices = [
+    { label: "Off", update: { frameGeneration: "Off" } },
+    { label: "X2", update: { frameGeneration: "LSFG3", multiplier: 2 } },
+    { label: "X3", update: { frameGeneration: "LSFG3", multiplier: 3 } },
+    { label: "X4", update: { frameGeneration: "LSFG3", multiplier: 4 } },
+    { label: "Auto", update: { frameGeneration: "LSFG3Adaptive" } },
+  ];
+  const losslessScalingChoices = ["Off", "LS1", "FSR"];
+
+  /** Notch of Lossless Scaling's current frame generation setting. */
+  function losslessFrameIndex(state) {
+    if (state?.frameGeneration === "LSFG3Adaptive") return 4;
+    if (state?.frameGeneration !== "LSFG3") return 0;
+    return Math.min(3, Math.max(1, (Number(state.multiplier) || 2) - 1));
+  }
+
   function nearestIndex(values, value) {
     if (!values.length) return 0;
     let best = 0;
@@ -347,7 +399,8 @@
   const internals = {
     notches, nearestIndex, powerModes, fallbackText, mergeSettingsSections, tdpWarningText,
     deviceDescription, profileDescription, rtssLabels, profileChoiceOptions, profileUpdateBody, runningAppDescription,
-    steamProfileKey, tdpConfirmationText, createLocalHolds,
+    steamProfileKey, tdpConfirmationText, createLocalHolds, createStateCache,
+    losslessFrameChoices, losslessScalingChoices, losslessFrameIndex,
   };
   if (window.__tfsPerfTabTestHooks === true) {
     window.__tfsPerfTabInternals = internals;
@@ -375,6 +428,9 @@
   const profilesOpenKey = "tfs.perfTab.profilesOpen";
   const profileRoute = "/tfs/game-profile/:key";
   const state = { remover: null, settingsRemover: null, profileRouteRemover: null, timer: 0, destroyed: false, language: "english" };
+  const quickSettingsCache = createStateCache("tfs.perfTab.quickSettingsState", (() => {
+    try { return window.localStorage; } catch { return null; }
+  })());
 
   function apiBase() {
     const base = window.__steamLoaderApiBase || apiBaseFallback;
@@ -714,11 +770,80 @@
       return sections.length ? h(React.Fragment, null, ...sections) : null;
     }
 
+    // Lossless Scaling (Steam app): frame generation, upscaling, scale now.
+    function TfsLosslessSection() {
+      const [state, setState] = React.useState(null);
+      const [busy, setBusy] = React.useState(false);
+      const [message, setMessage] = React.useState("");
+      React.useEffect(() => {
+        let alive = true;
+        api("/api/lossless/state").then((value) => { if (alive) setState(value); }).catch(() => {});
+        return () => { alive = false; };
+      }, []);
+      if (!state?.installed) return null;
+
+      const run = (path, body, optimistic = null) => {
+        setBusy(true);
+        setMessage("");
+        if (optimistic) setState((current) => ({ ...current, ...optimistic }));
+        api(path, body)
+          .then((value) => { setState(value); setMessage(value?.message || ""); })
+          .catch((reason) => setMessage(String(reason?.message || reason)))
+          .finally(() => setBusy(false));
+      };
+      const frameIndex = losslessFrameIndex(state);
+      const scalingIndex = Math.max(0, losslessScalingChoices.indexOf(state.scalingType));
+      const rows = [
+        h(Slider, {
+          key: "ls-fg",
+          label: "Frame Generation",
+          description: state.running ? "Lossless Scaling restarts to apply a change." : undefined,
+          value: frameIndex,
+          min: 0,
+          max: losslessFrameChoices.length - 1,
+          step: 1,
+          notchCount: losslessFrameChoices.length,
+          notchLabels: losslessFrameChoices.map((choice, index) => ({ notchIndex: index, label: choice.label, value: index })),
+          notchTicksVisible: true,
+          disabled: busy,
+          onChangeComplete: (index) => run("/api/lossless/settings", losslessFrameChoices[index].update, {
+            frameGeneration: losslessFrameChoices[index].update.frameGeneration,
+            multiplier: losslessFrameChoices[index].update.multiplier ?? state.multiplier,
+          }),
+        }),
+        h(Slider, {
+          key: "ls-scaling",
+          label: "Upscaling",
+          value: scalingIndex,
+          min: 0,
+          max: losslessScalingChoices.length - 1,
+          step: 1,
+          notchCount: losslessScalingChoices.length,
+          notchLabels: losslessScalingChoices.map((label, index) => ({ notchIndex: index, label, value: index })),
+          notchTicksVisible: true,
+          disabled: busy,
+          onChangeComplete: (index) => run("/api/lossless/settings", { scalingType: losslessScalingChoices[index] },
+            { scalingType: losslessScalingChoices[index] }),
+        }),
+        ui.Field ? h(Row, { key: "ls-scale" }, h(ui.Field, {
+          label: busy ? "Working…" : "Scale the game now",
+          description: message || `Presses Lossless Scaling's hotkey${state.hotkey ? ` (${state.hotkey})` : ""} for the game in front.`,
+          focusable: true,
+          highlightOnFocus: true,
+          onActivate: () => { if (!busy) run("/api/lossless/scale", {}); },
+          onClick: () => { if (!busy) run("/api/lossless/scale", {}); },
+          childrenContainerWidth: "min",
+        }, h("span", { style: { fontSize: "16px", opacity: 0.8 } }, "▶"))) : null,
+      ].filter(Boolean);
+      return h(Section, { title: "Lossless Scaling" }, ...rows);
+    }
+
     const ErrorBoundary = core.ErrorBoundary;
     return function TfsPerfTabPanel({ original }) {
       return h(React.Fragment, null,
         original,
-        ErrorBoundary ? h(ErrorBoundary, { name: "TFS Performance" }, h(TfsPerfSection)) : h(TfsPerfSection));
+        ErrorBoundary ? h(ErrorBoundary, { name: "TFS Performance" }, h(TfsPerfSection)) : h(TfsPerfSection),
+        ErrorBoundary ? h(ErrorBoundary, { name: "TFS Lossless Scaling" }, h(TfsLosslessSection)) : h(TfsLosslessSection));
     };
   }
 
@@ -728,12 +853,13 @@
 
   function useQuickSettings() {
     const React = window.__tfs.React;
-    const [qs, setQs] = React.useState(null);
+    // First frame: the last known state, so the rows appear together with Steam's own.
+    const [qs, setQs] = React.useState(() => quickSettingsCache.read());
     const pending = React.useRef({});
     const holds = React.useRef(null);
     if (!holds.current) holds.current = createLocalHolds();
     const load = React.useCallback(() => {
-      api("/api/quick-settings/state").then((value) => setQs(holds.current.apply(value))).catch(() => {});
+      api("/api/quick-settings/state").then((value) => setQs(holds.current.apply(quickSettingsCache.remember(value)))).catch(() => {});
     }, []);
     React.useEffect(() => {
       load();
@@ -751,7 +877,7 @@
       pending.current[key] = window.setTimeout(() => {
         holds.current.hold(key, optimistic);
         api(path, body)
-          .then((value) => { holds.current.release(key, optimistic); setQs(holds.current.apply(value)); })
+          .then((value) => { holds.current.release(key, optimistic); setQs(holds.current.apply(quickSettingsCache.remember(value))); })
           .catch(() => { holds.current.release(key, optimistic); load(); });
       }, delay);
     };
@@ -1150,6 +1276,8 @@
     internals,
   };
   loadLanguage();
+  // Without a remembered state (first run), fetch one now so the first Quick Settings open has rows.
+  if (!quickSettingsCache.read()) api("/api/quick-settings/state").then((value) => quickSettingsCache.remember(value)).catch(() => {});
   refreshProfileSupport();
   state.supportTimer = window.setInterval(refreshProfileSupport, 30000);
   void install();

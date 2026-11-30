@@ -201,11 +201,12 @@ internal static class ManagedGogDlHelper
         Task.WaitAll(outputTask, errorTask);
         if (process.ExitCode != 0 || !File.Exists(AuthPath))
         {
-            var message = new[] { errorTask.Result, outputTask.Result }
-                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
-                ?.Trim();
             throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(message) ? "GOG sign-in failed." : message);
+                ManagedLegendaryHelper.SummarizeHelperFailure(
+                    "GOG",
+                    process.ExitCode,
+                    errorTask.Result,
+                    outputTask.Result));
         }
 
         return toolPath;

@@ -233,6 +233,15 @@ public sealed class SteamLoaderBackgroundHost
             // OmniLibrary download row on the game page, right below Play
             // (after hltb-core so it wraps outermost and sits above HLTB).
             EmbeddedAssetReader.ReadText("Assets/download-core.js"),
+            // OmniLibrary install page (/tfs/install/:appId): location,
+            // language and DLC before a first Epic or GOG download.
+            EmbeddedAssetReader.ReadText("Assets/install-options.js"),
+            // OmniLibrary store tabs as Steam's own Library tabs (patches the
+            // /library route and splices the tabs into Steam's tab list).
+            EmbeddedAssetReader.ReadText("Assets/omnilibrary-tabs-core.js"),
+            // Library Tabs: custom tabs with filters, Steam tabs hidden or
+            // reordered (idea from TabMaster); arranged inside the splice above.
+            EmbeddedAssetReader.ReadText("Assets/library-tabs-core.js"),
             // TFS Overture: game page theme music and its settings route.
             EmbeddedAssetReader.ReadText("Assets/overture-core.js"),
             // TFS Metadata: per-game metadata editor route (/tfs/metadata/:appId).
@@ -241,15 +250,19 @@ public sealed class SteamLoaderBackgroundHost
             EmbeddedAssetReader.ReadText("Assets/artwork-picker.js"),
             // TFS section in Steam's own Performance tab (core.qam.patchTab).
             EmbeddedAssetReader.ReadText("Assets/perf-tab.js"),
+            // Battery, temperatures (Performance tab), Wi-Fi and Bluetooth (Quick Settings tab).
+            EmbeddedAssetReader.ReadText("Assets/system-info-tab.js"),
             // TFS Popups: hands Steam's toasts to the TFS overlay (settings: Quick Access plugin).
             // It also retires the removed notification-scale.js / menu-scale.js.
             EmbeddedAssetReader.ReadText("Assets/popups-core.js"),
             // Controller intro video (/tfs/intro): once after installation, replay from Settings.
-            EmbeddedAssetReader.ReadText("Assets/intro-video.js"));
+            EmbeddedAssetReader.ReadText("Assets/intro-video.js"),
+            // SaveOverlay: brings Big Picture to the front when its STEAM menu or
+            // Quick Access opens while another window is active.
+            EmbeddedAssetReader.ReadText("Assets/save-overlay.js"));
         var popupScript = string.Join(
             Environment.NewLine,
             EmbeddedAssetReader.ReadText("Assets/st-frontend-lib.js"),
-            EmbeddedAssetReader.ReadText("Assets/tabhero-engine.js"),
             EmbeddedAssetReader.ReadText("Assets/quickaccess-popup.js"),
             // Window bridge: Steam keyboard for every text field + core.css (tfs-core).
             EmbeddedAssetReader.ReadText("Assets/window-bridge.js"));
@@ -257,7 +270,6 @@ public sealed class SteamLoaderBackgroundHost
             Environment.NewLine,
             EmbeddedAssetReader.ReadText("Assets/theme-surface.js"),
             EmbeddedAssetReader.ReadText("Assets/hltb-surface.js"),
-            EmbeddedAssetReader.ReadText("Assets/tabhero-engine.js"),
             EmbeddedAssetReader.ReadText("Assets/omnilibrary-tab-topology.js"),
             EmbeddedAssetReader.ReadText("Assets/library-tabs.js"),
             EmbeddedAssetReader.ReadText("Assets/xbox-library-surface.js"),
@@ -371,6 +383,16 @@ public sealed class SteamLoaderBackgroundHost
             () => steamLoaderSettingsService.IsPluginEnabled("popups"),
             steamLoaderSettingsService.GetNotificationScalePercent);
         _ = Task.Run(popupService.Start, cancellationToken);
+        using var egpuService = new Infrastructure.Egpu.EgpuService(
+            dataDirectory,
+            displaySwitchService,
+            steamInstallationService.ResolveSteamRootPath,
+            () => steamLoaderSettingsService.IsPluginEnabled("egpu"),
+            message => AppendDiagnosticLog(Path.Combine(dataDirectory, "egpu.log"), message));
+
+        var overtureService = new Infrastructure.Overture.OvertureService(
+            new Infrastructure.Overture.OvertureSettingsStore(Path.Combine(dataDirectory, "overture.json")),
+            Path.Combine(dataDirectory, "overture"));
         await using var apiServer = new SteamLoaderApiServer(
             audioOutputDeviceService,
             displaySwitchService,
@@ -415,28 +437,56 @@ public sealed class SteamLoaderBackgroundHost
             FrontendBundles = frontendBundles,
             Trailers = new Infrastructure.Trailers.TrailerService(
                 httpClient,
-                new Infrastructure.Trailers.TrailerSettingsStore(Path.Combine(dataDirectory, "trailers.json"))),
-            Overture = new Infrastructure.Overture.OvertureService(
-                new Infrastructure.Overture.OvertureSettingsStore(Path.Combine(dataDirectory, "overture.json")),
-                Path.Combine(dataDirectory, "overture")),
+                new Infrastructure.Trailers.TrailerSettingsStore(Path.Combine(dataDirectory, "trailers.json")),
+                youtube: new Infrastructure.Trailers.TrailerYoutubeSource(overtureService.Youtube)),
+            Overture = overtureService,
             ArtworkPicker = new ArtworkPickerService(
                 artworkService,
                 new SteamOfficialArtworkService(httpClient),
                 httpClient,
-                Path.Combine(dataDirectory, "artwork-matches.json")),
+                Path.Combine(dataDirectory, "artwork-matches.json"))
+            {
+                StoreArtwork = new StoreArtworkCatalog(httpClient),
+                ResolveOmniLibraryGame = appId =>
+                {
+                    if (appId is <= 0 or > uint.MaxValue)
+                    {
+                        return null;
+                    }
+
+                    var detail = storeSyncService.GetUnifySteamGame((uint)appId);
+                    return detail.Game is { } omniGame && !string.IsNullOrWhiteSpace(detail.StoreId)
+                        ? (detail.StoreId, omniGame.Id, omniGame.ImageUrl)
+                        : null;
+                },
+            },
             PerfTab = new Infrastructure.PerfTab.PerfTabService(
                 performanceService,
                 displaySwitchService,
                 handheldPerformanceService,
                 dataDirectory),
+            LosslessScaling = new Infrastructure.PerfTab.LosslessScalingService(),
             QuickSettings = new Infrastructure.PerfTab.QuickSettingsService(
                 audioOutputDeviceService,
                 displaySwitchService,
                 hdrDisplayService),
+            SystemInfo = new SystemInfoServices(
+                new Infrastructure.SystemInfo.SystemSensorReader(),
+                new Infrastructure.SystemInfo.WifiService(
+                    message => AppendDiagnosticLog(Path.Combine(dataDirectory, "system-info.log"), message)),
+                bluetoothDeviceService),
             Popups = popupService,
             DiscordWeb = new DiscordWebBridge(
                 devToolsClient,
-                message => AppendDiagnosticLog(Path.Combine(dataDirectory, "discord-web.log"), message))
+                message => AppendDiagnosticLog(Path.Combine(dataDirectory, "discord-web.log"), message)),
+            StartupApps = new Infrastructure.SystemTools.WindowsStartupAppsService(
+                message => AppendDiagnosticLog(Path.Combine(dataDirectory, "startup-apps.log"), message)),
+            SaveOverlay = new SaveOverlayService(
+                steamLoaderSettingsService.IsSaveOverlayEnabled,
+                Path.Combine(dataDirectory, "save-overlay.log")),
+            SetSaveOverlayEnabled = steamLoaderSettingsService.SetSaveOverlay,
+            Egpu = egpuService,
+            LibraryTabsConfigPath = Path.Combine(dataDirectory, "library-tabs.json")
         };
 
         var injector = new QuickAccessShellInjector(
@@ -456,6 +506,7 @@ public sealed class SteamLoaderBackgroundHost
             [themesStoreBundle, discordBundle]);
 
         await apiServer.StartAsync(cancellationToken);
+        egpuService.Start();
         _ = themesService.StartBackendOnStartupAsync();
         using var shellGuardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var shellGuardTask = shellGuardService.RunAsync(shellGuardCts.Token);
@@ -466,6 +517,14 @@ public sealed class SteamLoaderBackgroundHost
         var autoSisirTask = autoSisirService.RunAsync(autoSisirCts.Token);
         using var storeSyncAutomationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var storeSyncAutomationTask = storeSyncAutomationService.RunAsync(storeSyncAutomationCts.Token);
+        // Epic and GOG games update on their own (per-store switch in OmniLibrary).
+        var omniLibraryAutoUpdateTask = new OmniLibraryAutoUpdateService(
+            () => storeSyncService.GetUnifySteamState().UnifySteam,
+            (storeId, gameId) => (apiServer.TryStartAutomaticUpdate(storeId, gameId, out var message), message),
+            () => steamLoaderSettingsService.IsPluginEnabled("omnilibrary"),
+            log: message => AppendDiagnosticLog(
+                Path.Combine(dataDirectory, "omnilibrary-refresh.log"),
+                message)).RunAsync(storeSyncAutomationCts.Token);
         using var storeRefreshCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var storeRefreshTask = storeService.RunRefreshLoopAsync(
             static () => true,
@@ -567,6 +626,7 @@ public sealed class SteamLoaderBackgroundHost
             try
             {
                 await storeSyncAutomationTask;
+                await omniLibraryAutoUpdateTask;
             }
             catch (OperationCanceledException)
             {

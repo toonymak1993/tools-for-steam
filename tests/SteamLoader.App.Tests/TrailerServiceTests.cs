@@ -93,6 +93,108 @@ public sealed class TrailerServiceTests
         Assert.Empty(service.GetSettings().DisabledAppIds);
     }
 
+    private sealed class FakeYoutube(params Infrastructure.Overture.OvertureSearchResult[] results) : ITrailerYoutubeSource
+    {
+        public int Searches { get; private set; }
+
+        public int Resolves { get; private set; }
+
+        public Task<IReadOnlyList<Infrastructure.Overture.OvertureSearchResult>> SearchAsync(
+            string query,
+            int count,
+            CancellationToken cancellationToken)
+        {
+            Searches++;
+            return Task.FromResult<IReadOnlyList<Infrastructure.Overture.OvertureSearchResult>>(results);
+        }
+
+        public Task<TrailerStreams?> ResolveStreamsAsync(string videoId, int maxHeight, CancellationToken cancellationToken)
+        {
+            Resolves++;
+            return Task.FromResult<TrailerStreams?>(new TrailerStreams(
+                $"https://rr1.googlevideo.com/videoplayback?id={videoId}&h={maxHeight}",
+                $"https://rr1.googlevideo.com/videoplayback?id={videoId}&audio=1"));
+        }
+    }
+
+    [Fact]
+    public async Task ShortcutsWithoutASteamTrailerPlayTheOfficialYoutubeTrailer()
+    {
+        using var directory = new TempDirectory();
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsoluteUri.Contains("storesearch", StringComparison.Ordinal) ? """{"items":[]}""" : "{}");
+        var store = new TrailerSettingsStore(directory.File("trailers.json"));
+        var youtube = new FakeYoutube(
+            new("aaaaaaaaaaa", "Halo Infinite Review", "Critic", 600),
+            new("bbbbbbbbbbb", "Halo Infinite - Campaign Gameplay Trailer", "Fan", 150),
+            new("ccccccccccc", "Halo Infinite - Official Campaign Trailer", "Halo", 160));
+        var service = new TrailerService(new HttpClient(handler), store, youtube: youtube);
+
+        var game = await service.GetGameAsync(2_900_000_001, "Halo Infinite", isShortcut: true, CancellationToken.None);
+
+        Assert.Equal("youtube", game.MatchSource);
+        var movie = Assert.Single(game.Movies);
+        Assert.Equal(movie.Id, game.SelectedMovieId);
+        Assert.True(movie.Id < 0);
+        Assert.Equal("youtube", movie.Source);
+        Assert.Contains("id=ccccccccccc&h=1080", movie.VideoUrl, StringComparison.Ordinal);
+        Assert.Contains("audio=1", movie.AudioUrl, StringComparison.Ordinal);
+        Assert.Equal(string.Empty, movie.DashH264);
+
+        await new TrailerService(new HttpClient(handler), store, youtube: youtube)
+            .GetGameAsync(2_900_000_001, "Halo Infinite", isShortcut: true, CancellationToken.None);
+        Assert.Equal(1, youtube.Searches); // the choice is remembered per title
+    }
+
+    [Fact]
+    public async Task YoutubeFallbackCanBeTurnedOffAndNeverReplacesAChosenSteamApp()
+    {
+        using var directory = new TempDirectory();
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsoluteUri.Contains("storesearch", StringComparison.Ordinal) ? """{"items":[]}""" : "{}");
+        var youtube = new FakeYoutube(new Infrastructure.Overture.OvertureSearchResult("ccccccccccc", "Game Official Trailer", null, 90));
+        var service = new TrailerService(new HttpClient(handler), new TrailerSettingsStore(directory.File("trailers.json")), youtube: youtube);
+
+        service.SaveSettings(new TrailerGlobalUpdate(null, null, null, null, null, null, YoutubeFallback: false));
+        var off = await service.GetGameAsync(2_900_000_002, "Game", isShortcut: true, CancellationToken.None);
+        Assert.Empty(off.Movies);
+        Assert.False(service.GetSettings().YoutubeFallback);
+
+        service.SaveSettings(new TrailerGlobalUpdate(null, null, null, null, null, null, YoutubeFallback: true));
+        service.SaveGame(2_900_000_002, new TrailerGameSettings { SteamAppId = 1145360 });
+        var manual = await service.GetGameAsync(2_900_000_002, "Game", isShortcut: true, CancellationToken.None);
+        Assert.Equal("manual", manual.MatchSource);
+        Assert.Equal(0, youtube.Searches);
+    }
+
+    [Theory]
+    [InlineData("Halo Infinite", "Halo Infinite – Official Launch Trailer", 120.0, true)]
+    [InlineData("Halo Infinite", "HALO INFINITE Trailer (2021)", null, true)]
+    [InlineData("Halo Infinite", "Halo Infinite Trailer Reaction", 300.0, false)]
+    [InlineData("Halo Infinite", "Halo Infinite Official Trailer", 3600.0, false)]
+    [InlineData("Halo Infinite", "Halo 5 Official Trailer", 120.0, false)]
+    [InlineData("Halo Infinite", "Halo Infinite Gameplay", 120.0, false)]
+    public void PickYoutubeTrailer_OnlyTakesTheGamesOwnTrailer(string game, string title, double? duration, bool expected)
+    {
+        var result = new Infrastructure.Overture.OvertureSearchResult("ccccccccccc", title, null, duration);
+
+        Assert.Equal(expected, TrailerService.PickYoutubeTrailer(game, [result]) is not null);
+    }
+
+    [Fact]
+    public void YoutubeStreamUrls_ComeFromYtDlpOutput()
+    {
+        Assert.Equal(
+            ("https://a.googlevideo.com/v", "https://a.googlevideo.com/a"),
+            Infrastructure.Overture.OvertureYoutubeTools.ParseStreamUrls(0, "https://a.googlevideo.com/v\nhttps://a.googlevideo.com/a\n"));
+        Assert.Equal(
+            ("https://a.googlevideo.com/muxed", string.Empty),
+            Infrastructure.Overture.OvertureYoutubeTools.ParseStreamUrls(0, "WARNING: x\nhttps://a.googlevideo.com/muxed\n"));
+        Assert.Null(Infrastructure.Overture.OvertureYoutubeTools.ParseStreamUrls(1, "https://a.googlevideo.com/v"));
+        Assert.Null(Infrastructure.Overture.OvertureYoutubeTools.ParseStreamUrls(0, "http://insecure/v"));
+        Assert.NotEqual(TrailerService.YoutubeMovieId("aaaaaaaaaaa"), TrailerService.YoutubeMovieId("aaaaaaaaaab"));
+    }
+
     [Fact]
     public async Task ShortcutsAreMatchedOnceAndTheMatchIsRemembered()
     {

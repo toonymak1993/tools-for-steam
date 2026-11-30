@@ -225,6 +225,9 @@ public sealed record UnifySteamStoreState(
 
     public bool GogGalaxyLaunchEnabled { get; init; }
 
+    /// <summary>Epic and GOG: installed games update on their own.</summary>
+    public bool AutoUpdateGames { get; init; }
+
     /// <summary>Emulation library: install emulators automatically once a system has ROMs.</summary>
     public bool AutoInstallEmulators { get; init; }
 

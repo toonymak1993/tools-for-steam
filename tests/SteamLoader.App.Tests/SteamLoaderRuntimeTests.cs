@@ -16,6 +16,7 @@ public sealed class SteamLoaderRuntimeTests
     [Theory]
     [InlineData(SteamLoaderRuntime.LegacyStartupModeShell)]
     [InlineData(SteamLoaderRuntime.StartupModeTray)]
+    [InlineData(SteamLoaderRuntime.StartupModeManual)]
     [InlineData(null)]
     public void ShouldUseConsoleStart_IgnoresALeftoverSignInTaskOutsideConsoleMode(string? startupMode)
     {
@@ -41,6 +42,17 @@ public sealed class SteamLoaderRuntimeTests
     public void IsConsoleStartupMode_OnlyCoversConsoleMode(string? startupMode, bool expected)
     {
         Assert.Equal(expected, SteamLoaderRuntime.IsConsoleStartupMode(startupMode));
+    }
+
+    [Theory]
+    [InlineData(SteamLoaderRuntime.StartupModeManual, true)]
+    [InlineData("Manual", true)]
+    [InlineData(SteamLoaderRuntime.StartupModeConsole, false)]
+    [InlineData(SteamLoaderRuntime.StartupModeTray, false)]
+    [InlineData(null, false)]
+    public void IsManualStartupMode_OnlyCoversManualMode(string? startupMode, bool expected)
+    {
+        Assert.Equal(expected, SteamLoaderRuntime.IsManualStartupMode(startupMode));
     }
 
     [Fact]

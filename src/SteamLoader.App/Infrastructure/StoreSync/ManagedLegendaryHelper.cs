@@ -170,13 +170,10 @@ internal static class ManagedLegendaryHelper
             }
 
             Task.WaitAll(outputTask, errorTask);
-            if (process.ExitCode != 0)
+            if (process.ExitCode != 0 || !File.Exists(UserDataPath))
             {
-                var message = new[] { errorTask.Result, outputTask.Result }
-                    .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
-                    ?.Trim();
                 throw new InvalidOperationException(
-                    string.IsNullOrWhiteSpace(message) ? "Epic sign-in failed." : message);
+                    SummarizeHelperFailure("Epic", process.ExitCode, errorTask.Result, outputTask.Result));
             }
 
             return toolPath;
@@ -240,6 +237,45 @@ internal static class ManagedLegendaryHelper
         {
             CredentialGate.Release();
         }
+    }
+
+    /// <summary>
+    /// The helper's own error line, not its whole INFO log. Legendary and
+    /// gogdl print progress to stderr even on success, so the first non-empty
+    /// stream used to hide the actual reason behind "[cli] INFO: ..." lines.
+    /// </summary>
+    internal static string SummarizeHelperFailure(string store, int exitCode, string standardError, string standardOutput)
+    {
+        var lines = $"{standardError}\n{standardOutput}"
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.Length > 0)
+            .ToArray();
+        var interesting = lines.LastOrDefault(line =>
+                line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("errorMessage", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("HTTP", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Exception", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("failed", StringComparison.OrdinalIgnoreCase))
+            ?? lines.LastOrDefault();
+        if (string.IsNullOrWhiteSpace(interesting) ||
+            interesting.Equals("{\"error\": true}", StringComparison.Ordinal))
+        {
+            return $"{store} rejected the sign-in code (helper exit {exitCode}). Close this window and sign in again.";
+        }
+
+        // Strip the logger prefix ("[cli] ERROR: ").
+        var marker = interesting.IndexOf("ERROR:", StringComparison.OrdinalIgnoreCase);
+        if (marker >= 0)
+        {
+            interesting = interesting[(marker + "ERROR:".Length)..].Trim();
+        }
+
+        if (interesting.Length > 300)
+        {
+            interesting = interesting[..300] + "…";
+        }
+
+        return $"{store} sign-in failed: {interesting}";
     }
 
     private static bool HasExpectedHash(string path)
