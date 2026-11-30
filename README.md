@@ -4,11 +4,11 @@
 
 ### The controller-first console layer for Steam on Windows
 
-[![Open Beta](https://img.shields.io/badge/Open_Beta-0.2.0-7c5cff?style=for-the-badge)](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.0)
+[![Open Beta](https://img.shields.io/badge/Open_Beta-0.2.1-7c5cff?style=for-the-badge)](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.1)
 [![Windows](https://img.shields.io/badge/platform-Windows_10%2F11_x64-0078d4?style=for-the-badge&logo=windows)](#requirements)
 [![Console Mode](https://img.shields.io/badge/Console_Mode-controller_first-107c10?style=for-the-badge)](#startup-modes)
 
-**[⬇️ Download Open Beta 0.2.0](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.0)** · [All releases](https://github.com/toonymak1993/tools-for-steam/releases)
+**[⬇️ Download Open Beta 0.2.1](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.1)** · [All releases](https://github.com/toonymak1993/tools-for-steam/releases)
 
 </div>
 
@@ -19,7 +19,25 @@ Tools for Steam (TFS) turns Steam Big Picture on a Windows PC or handheld into a
 > [!IMPORTANT]
 > **This is an Open Beta.** TFS runs on more handhelds, PCs and setups than one person can test, so there will be bugs. Please report every crash, glitch and "huh, that's weird" in [Issues](https://github.com/toonymak1993/tools-for-steam/issues). New Open Beta installers will keep dropping over the next days as fixes land, so keep an eye on the [releases page](https://github.com/toonymak1993/tools-for-steam/releases).
 
-## ✨ What's new in Open Beta 0.2.0
+## ✨ What's new in Open Beta 0.2.1
+
+| | |
+|---|---|
+| 📑 **Library Tabs** | Build your own Library tabs with filters, hide or reorder Steam's tabs, and hold LB/RB to move one. Replaces Tab Hero. |
+| 🔌 **eGPU** | Status, setup check, screen switching, safe disconnect and a GPU per game, over USB4, Thunderbolt or OcuLink. |
+| 📥 **OmniLibrary** | Steam's own button now installs, pauses and resumes your store games. Epic and GOG games get an install page: location, owned DLC and, for GOG, language. |
+| 🔄 **Automatic updates** | Installed Epic and GOG games update on their own (optional, per store). |
+| ☁️ **GOG cloud saves** | GOG games keep their saves in the GOG cloud. |
+| 🔑 **New sign-in window** | Epic, GOG and Xbox, with clearer error messages. |
+| 🖼️ **More artwork** | TFS Artworks also offers images from the Xbox, Epic and GOG stores. |
+| 🎬 **YouTube trailers** | Non-Steam games play a YouTube trailer when Steam has none (uses TFS Overture's YouTube support). |
+| 📊 **System info in Quick Access** | Battery and temperatures in Performance, Wi-Fi and Bluetooth in Quick Settings. |
+| 🎞️ **Lossless Scaling** | Frame generation and upscaling right from Performance. |
+| 🖥️ **Startup Apps** | Choose which Windows apps start with Console Mode. |
+| ✋ **Manual mode** | No autostart and no tray icon. Start TFS yourself; it closes after Steam does. |
+| 🎮 **Xbox full screen experience** | Use TFS as its home app (where Windows offers it). |
+
+## Highlights since Open Beta 0.2.0
 
 | | |
 |---|---|
@@ -97,11 +115,11 @@ Browse and apply CSS Loader themes with the controller.
 
 ## Install
 
-1. Open the [Open Beta 0.2.0 release](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.0).
-2. Download `ToolsForSteamSetup-0.2.0.exe`. It is signed by *Open Source Developer Luis Antonio Garcia Roque* (Certum).
+1. Open the [Open Beta 0.2.1 release](https://github.com/toonymak1993/tools-for-steam/releases/tag/v0.2.1).
+2. Download `ToolsForSteamSetup-0.2.1.exe`. It is signed by *Open Source Developer Luis Antonio Garcia Roque* (Certum).
 3. Run the installer and pick a startup mode. **Console Mode** is recommended for couch and handheld setups.
 
-Open Beta builds are published as pre-releases and are not installed by the automatic updater. Install each new beta from the releases page. Coming from 0.4.x? TFS restarted its version numbers with this beta, so install it once by hand.
+Open Beta builds are published as pre-releases and are not installed by the automatic updater. Install each new beta from the releases page. Coming from 0.4.x? TFS restarted its version numbers with 0.2.0, so install it once by hand.
 
 ## Startup modes
 
@@ -112,6 +130,10 @@ Explorer stays the Windows shell. A visible sign-in task for the current user st
 ### eTray
 
 Windows starts normally and TFS runs quietly in the background. This is the least invasive option and a good starting point for testing.
+
+### Manual
+
+No autostart and no tray icon. Start TFS yourself; it closes after Steam does. Choose it in the TFS settings in Quick Access.
 
 ## Requirements
 
