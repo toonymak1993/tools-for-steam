@@ -104,7 +104,7 @@ test("the OmniLibrary page finds sections and achievement store on Vite", () => 
 
 test("the Quick Access library reads Vite modules through the core", () => {
   const lib = read("src/SteamLoader.App/Assets/st-frontend-lib.js");
-  assert.match(lib, /const libVersion = 59;/);
+  assert.match(lib, /const libVersion = 60;/);
   assert.match(lib, /core\?\.moduleSystem !== "vite"/);
   assert.match(lib, /return refreshLocalRegistryFromModules\(viteModules\);/);
 });

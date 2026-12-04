@@ -7,7 +7,7 @@
 // every action reachable with a controller. Backend: /api/system-info/*.
 (() => {
   // 1: first version.
-  const version = 1;
+  const version = 2;
 
   // -----------------------------------------------------------------------
   // Pure helpers (tests: window.__tfsSystemInfoTestHooks)
@@ -701,13 +701,18 @@
   function wrapSettingsPanel(core, Original) {
     if (settingsPanelCache.has(Original)) return settingsPanelCache.get(Original);
     const { React, h, Section, useSystemSettings } = createSettingsParts(core);
+    // A section Steam cannot render must not take Steam's own panel down.
+    const ErrorBoundary = core.ErrorBoundary;
+    const guard = (key, section) => (ErrorBoundary
+      ? h(ErrorBoundary, { key, name: "TFS System" }, section)
+      : section);
     const Wrapped = function TfsSystemQuickSettingsPanel(props) {
       const output = Original(props);
       const rows = useSystemSettings();
       const t = text();
       return appendSections(React, output, [
-        rows.wifi.length ? h(Section, { key: "tfs-wifi", title: t.wifi }, ...rows.wifi) : null,
-        rows.bluetooth.length ? h(Section, { key: "tfs-bluetooth", title: t.bluetooth }, ...rows.bluetooth) : null,
+        rows.wifi.length ? guard("tfs-wifi", h(Section, { key: "tfs-wifi", title: t.wifi }, ...rows.wifi)) : null,
+        rows.bluetooth.length ? guard("tfs-bluetooth", h(Section, { key: "tfs-bluetooth", title: t.bluetooth }, ...rows.bluetooth)) : null,
       ]);
     };
     settingsPanelCache.set(Original, Wrapped);

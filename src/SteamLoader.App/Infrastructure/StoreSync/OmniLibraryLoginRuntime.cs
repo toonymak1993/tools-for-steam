@@ -199,7 +199,8 @@ internal static class OmniLibraryLoginRuntime
         private static readonly SolidColorBrush MutedForeground = new(WpfColor.FromRgb(163, 174, 190));
         private static readonly SolidColorBrush AccentBackground = new(WpfColor.FromRgb(48, 111, 219));
 
-        private readonly StoreLoginProfile _profile;
+        // Replaced by a fresh one (new state and PKCE verifier) on a retry.
+        private StoreLoginProfile _profile;
         private readonly WebView2 _webView = new();
         private readonly TextBlock _statusText = new();
         private readonly System.Windows.Controls.Button _closeButton = new();
@@ -212,6 +213,8 @@ internal static class OmniLibraryLoginRuntime
         private OmniLibraryLoginGamepad? _gamepad;
         private bool _completing;
         private bool _successful;
+        private bool _failurePageVisible;
+        private bool _failurePageLoading;
 
         public StoreLoginWindow(StoreLoginProfile profile)
         {
@@ -444,7 +447,12 @@ internal static class OmniLibraryLoginRuntime
                     OmniLibraryLoginGamepad.ShowTouchKeyboard();
                     break;
                 case "back":
-                    if (_webView.CoreWebView2.CanGoBack)
+                    if (_failurePageVisible)
+                    {
+                        // Never back into the finished sign-in page.
+                        Close();
+                    }
+                    else if (_webView.CoreWebView2.CanGoBack)
                     {
                         _webView.CoreWebView2.GoBack();
                     }
@@ -560,6 +568,7 @@ internal static class OmniLibraryLoginRuntime
                 _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
                 _webView.CoreWebView2.WebResourceResponseReceived += OnWebResourceResponseReceived;
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
+                _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     OmniLibraryLoginGamepad.NavigationScript);
                 StartGamepad();
@@ -576,6 +585,21 @@ internal static class OmniLibraryLoginRuntime
 
         private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
         {
+            if (_failurePageLoading && !e.IsUserInitiated &&
+                (e.Uri.StartsWith("data:text/html", StringComparison.OrdinalIgnoreCase) ||
+                 e.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase)))
+            {
+                _failurePageLoading = false;
+                return;
+            }
+
+            if (_failurePageVisible)
+            {
+                // Late navigation of the page whose sign-in already ended.
+                e.Cancel = true;
+                return;
+            }
+
             if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) ||
                 !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
@@ -722,6 +746,7 @@ internal static class OmniLibraryLoginRuntime
 
             _completing = true;
             _closeButton.IsEnabled = false;
+            _statusText.Foreground = MutedForeground;
             _statusText.Text = $"Sign-in confirmed. Connecting {_profile.Title} to OmniLibrary…";
             OmniLibraryLoginLog.Write(_profile.StoreId, "Redeeming the authorization code.");
             try
@@ -763,6 +788,85 @@ internal static class OmniLibraryLoginRuntime
             _statusText.Text = $"Sign-in failed: {message}";
             _statusText.Foreground = WpfBrushes.OrangeRed;
             _closeButton.Content = "Close";
+            if (_webView.CoreWebView2 is null || _failurePageVisible)
+            {
+                return;
+            }
+
+            // The authorization code is spent. Leaving the provider page up
+            // showed a sign-in that seemed to continue (2026-12-01: Microsoft
+            // "Setting up your passkey..." under the error) and every press
+            // there repeated the same failure.
+            _failurePageVisible = true;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_lifetime.IsCancellationRequested || !_failurePageVisible)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _failurePageLoading = true;
+                    _webView.CoreWebView2.Stop();
+                    _webView.CoreWebView2.NavigateToString(BuildFailurePage(_profile.Title, message));
+                }
+                catch
+                {
+                    _failurePageLoading = false;
+                }
+            });
+        }
+
+        internal static string BuildFailurePage(string title, string message) =>
+            $$"""
+            <!doctype html><html><head><meta charset="utf-8"><style>
+            body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0c1016;color:#fff;font:18px "Segoe UI",sans-serif}
+            main{max-width:640px;padding:32px;text-align:center}
+            h1{font-size:26px;margin:0 0 14px}p{color:#a3aebe;line-height:1.5;margin:0 0 26px;overflow-wrap:anywhere}
+            button{font:600 18px "Segoe UI",sans-serif;color:#fff;background:#306fdb;border:0;border-radius:6px;padding:14px 28px}
+            </style></head><body><main><h1>{{System.Net.WebUtility.HtmlEncode(title)}} could not be connected</h1>
+            <p>{{System.Net.WebUtility.HtmlEncode(message)}}</p>
+            <button autofocus onclick="chrome.webview.postMessage('retry')">Sign in with another account</button>
+            </main></body></html>
+            """;
+
+        private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            // Only our own failure page may restart the sign-in.
+            if (!_failurePageVisible || _completing ||
+                !Uri.TryCreate(e.Source, UriKind.Absolute, out var source) ||
+                source.Scheme is not ("about" or "data"))
+            {
+                return;
+            }
+
+            try
+            {
+                if (e.TryGetWebMessageAsString() == "retry")
+                {
+                    RestartSignIn();
+                }
+            }
+            catch (ArgumentException)
+            {
+            }
+        }
+
+        /// <summary>Fresh attempt: no remembered account, new state and verifier.</summary>
+        private void RestartSignIn()
+        {
+            OmniLibraryLoginLog.Write(_profile.StoreId, "Starting over with a fresh sign-in.");
+            _profile = GetRequiredProfile(_profile.StoreId);
+            _failurePageVisible = false;
+            _failurePageLoading = false;
+            _statusText.Foreground = MutedForeground;
+            _statusText.Text =
+                $"Sign in on {_profile.Title}'s secure page. OmniLibrary never reads or stores your password.";
+            _closeButton.Content = "Cancel";
+            _webView.CoreWebView2.CookieManager.DeleteAllCookies();
+            _webView.CoreWebView2.Navigate(_profile.LoginUrl);
+            FocusPage();
         }
 
         private void OnKeyDown(object sender, System.Windows.Input.KeyEventArgs e)

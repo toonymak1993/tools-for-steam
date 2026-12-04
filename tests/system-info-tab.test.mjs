@@ -77,3 +77,8 @@ test("system sections are appended to Steam's own panel output", () => {
   assert.deepEqual(result.props.children.map((child) => child.props.title), ["Audio", "WLAN"]);
   assert.equal(appendSections(React, steam, [null]), steam);
 });
+
+test("the Wi-Fi and Bluetooth sections have their own error boundaries", () => {
+  assert.match(source, /guard\("tfs-wifi", h\(Section, \{ key: "tfs-wifi"/);
+  assert.match(source, /guard\("tfs-bluetooth", h\(Section, \{ key: "tfs-bluetooth"/);
+});

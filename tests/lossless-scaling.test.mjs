@@ -27,7 +27,7 @@ test("the frame generation slider shows Lossless Scaling's current mode", () => 
 test("the section only appears with Lossless Scaling installed and is wired to the API", () => {
   const host = read("src/SteamLoader.App/Hosting/SteamLoaderBackgroundHost.cs");
   const api = read("src/SteamLoader.App/Hosting/SteamLoaderApiServer.cs");
-  assert.match(source, /const version = 18;/);
+  assert.match(source, /const version = 19;/);
   assert.match(source, /if \(!state\?\.installed\) return null;/);
   assert.match(source, /run\("\/api\/lossless\/scale", \{\}\)/);
   assert.match(host, /LosslessScaling = new Infrastructure\.PerfTab\.LosslessScalingService\(\)/);

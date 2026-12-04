@@ -12,7 +12,7 @@
 (() => {
   // 16: internal/external screen rows in Steam's Quick Settings (was the Display plugin).
   // 17: Quick Settings rows render at once from the last known state (no wait for the backend).
-  const version = 18;
+  const version = 19;
 
   // -----------------------------------------------------------------------
   // Pure helpers (tests: window.__tfsPerfTabTestHooks)
@@ -1027,10 +1027,19 @@
       return { audioRows, appRows, displayRows };
     }
 
+    // Every row on its own, so a row Steam cannot render never takes Steam's panel down.
+    const ErrorBoundary = core.ErrorBoundary;
+    const guard = (rows) => (ErrorBoundary
+      ? rows.map((row) => h(ErrorBoundary, { key: row.key, name: "TFS Quick Settings" }, row))
+      : rows);
+
     const Wrapped = function TfsQuickSettingsPanel(props) {
       const output = Original(props);
       const [qs, send] = useQuickSettings();
-      const { audioRows, appRows, displayRows } = rowsFor(qs, send);
+      const rows = rowsFor(qs, send);
+      const audioRows = guard(rows.audioRows);
+      const appRows = guard(rows.appRows);
+      const displayRows = guard(rows.displayRows);
       const t = text();
       return mergeSettingsSections(React, output, {
         audioTitle: steamText("#QuickAccess_Tab_Settings_Section_Audio_Title", t.audio),

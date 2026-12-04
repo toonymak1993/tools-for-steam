@@ -1454,6 +1454,13 @@ test("OmniLibrary sign-in cannot hang and Sign In never blocks on catalog prepar
   assert.match(login, /OmniLibraryLoginWindowFocus\.PlaceOnTargetMonitor\(_handle\)/);
   assert.match(login, /OmniLibraryLoginWindowFocus\.TryBringToForeground\(_handle, keepTopMost: false\)/);
   assert.match(login, /action == "view"[\s\S]{0,60}SwitchToSteam\(\)/);
+  // A failure replaces the provider page (its code is spent) and offers a
+  // fresh attempt; the red error text never survives into the next attempt.
+  assert.match(login, /NavigateToString\(BuildFailurePage\(_profile\.Title, message\)\)/);
+  assert.match(login, /Sign in with another account/);
+  const restart = login.slice(login.indexOf("private void RestartSignIn()"));
+  assert.match(restart, /_profile = GetRequiredProfile\(_profile\.StoreId\);[\s\S]{0,200}_statusText\.Foreground = MutedForeground;/);
+  assert.match(login, /_statusText\.Foreground = MutedForeground;\s+_statusText\.Text = \$"Sign-in confirmed/);
   // Failed requests and sign-in errors are traceable without codes or tokens.
   assert.match(login, /omnilibrary-signin\.log/);
   assert.match(login, /e\.Response\.StatusCode >= 400/);

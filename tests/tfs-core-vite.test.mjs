@@ -110,3 +110,30 @@ test("a chunk-local memo component is found in the mounted tree", () => {
   assert.equal(core.findMountedMemoComponent("QuickAccessMenuBrowserView", root)?.value, memo);
   assert.equal(core.findMountedMemoComponent("Nope", root), null);
 });
+
+// Export names and prop lists of Steam build 11272995 (chunk with Steam's dialog components).
+// The text field row "dt" sorts before the real Field "lt"; its children reach an <input> (React error 137).
+test("core.ui.Field is Steam's plain row, not its text field or button row", async () => {
+  const textFieldRow = { render: function (e, t) { const { label: n, description: r, icon: i, layout: a, bottomSeparator: o, highlightOnFocus: s, ...c } = e; return { childrenLayout: a, childrenContainerWidth: "fixed", c, t, n, r, i, o, s }; } };
+  const inputRow = function (e) { const { bottomSeparator: t, childrenLayout: r, highlightOnFocus: c, spacingBetweenLabelAndChild: h, inputClassName: b, ...S } = e; return { t, r, c, h, b, S }; };
+  const buttonRow = { render: function (e, t) { const { label: n, bottomSeparator: u, highlightOnFocus: d, transparentBackground: h, layout: o, ...y } = e; return { childrenLayout: o, n, u, d, h, y, t }; } };
+  const field = function (e) { const { children: o, childrenLayout: s, spacingBetweenLabelAndChild: u, bottomSeparator: p, highlightOnFocus: h, transparentBackground: S, ...C } = e; return { o, s, u, p, h, S, C }; };
+  const namespace = { dt: textFieldRow, ht: inputRow, it: buttonRow, lt: field };
+  const location = { href: "https://steamloopback.host/index.html" };
+  const previousDocument = globalThis.document;
+  globalThis.document = { querySelector: () => ({}), querySelectorAll: () => [] };
+  try {
+    await core.loadViteModules({
+      refresh: true,
+      target: {
+        location,
+        performance: { getEntriesByType: () => [{ name: "https://steamloopback.host/chunk~1fa4b8f2ff.js", initiatorType: "script" }] },
+        document: globalThis.document,
+      },
+      importer: async () => namespace,
+    });
+    assert.equal(core.findUiComponent(core.UI_COMPONENT_SIGNATURES.Field), field);
+  } finally {
+    globalThis.document = previousDocument;
+  }
+});

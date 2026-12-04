@@ -229,3 +229,10 @@ test("the section is patched into Steam's Performance tab through the core", () 
   assert.match(host, /EmbeddedAssetReader\.ReadText\("Assets\/perf-tab\.js"\)/);
   assert.match(host, /PerfTab = new Infrastructure\.PerfTab\.PerfTabService\(/);
 });
+
+test("every TFS Quick Settings row has its own error boundary", () => {
+  assert.match(source, /rows\.map\(\(row\) => h\(ErrorBoundary, \{ key: row\.key, name: "TFS Quick Settings" \}, row\)\)/);
+  for (const name of ["audioRows", "appRows", "displayRows"]) {
+    assert.ok(source.includes(`const ${name} = guard(rows.${name});`));
+  }
+});

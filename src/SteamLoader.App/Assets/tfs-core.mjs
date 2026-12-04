@@ -1102,7 +1102,7 @@ function createTabsHook(core) {
 // Steam UI components (found by source signature, like Decky's @decky/ui)
 // ---------------------------------------------------------------------------
 
-const UI_COMPONENT_SIGNATURES = Object.freeze({
+export const UI_COMPONENT_SIGNATURES = Object.freeze({
   Focusable: { needles: ['"flow-children"', "onActivate", "focusClassName"] },
   DialogButton: { needles: ["DialogButton", "Secondary"], preferForwardRef: true },
   ToggleField: { needles: ["ToggleField"], preferForwardRef: true },
@@ -1115,7 +1115,13 @@ const UI_COMPONENT_SIGNATURES = Object.freeze({
   TextField: { needles: ["bShowClearAction"], preferLong: true },
   // Steam's Field row (label + description + children). Decky calls a plain
   // wrapper "PanelSectionRow"; that one is provided by core.ui itself.
-  Field: { needles: ["childrenLayout", "bottomSeparator", "highlightOnFocus"], preferExportKey: "D0" },
+  // Only the plain row destructures all of these: Steam's text field and button
+  // rows share the first three, and children given to a text field row end up
+  // in its <input> (React error 137, the Quick Settings crash on Vite builds).
+  Field: {
+    needles: ["childrenLayout", "bottomSeparator", "highlightOnFocus", "spacingBetweenLabelAndChild", "transparentBackground"],
+    preferExportKey: "D0",
+  },
   ConfirmModal: { needles: ["strOKButtonText", "strCancelButtonText", "bAlertDialog"] },
 });
 

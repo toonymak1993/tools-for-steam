@@ -1,6 +1,6 @@
 (() => {
   // Bump on every change: an older copy in a Steam window keeps running otherwise.
-  const libVersion = 59;
+  const libVersion = 60;
   const existing = window.STFrontendLib;
   if (existing?.version >= libVersion) {
     return;
@@ -114,7 +114,7 @@
     {
       id: "panelSectionRow",
       title: "Panel Section Row",
-      required: ["childrenLayout", "bottomSeparator", "highlightOnFocus", "transparentBackground"],
+      required: ["childrenLayout", "bottomSeparator", "highlightOnFocus", "spacingBetweenLabelAndChild", "transparentBackground"],
       preferredExports: ["D0"],
     },
   ]);

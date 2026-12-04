@@ -383,7 +383,7 @@ internal static class XboxLiveAuthService
         {
             "2148916227" => "this account is banned from Xbox",
             "2148916229" => "this account cannot use Xbox Live right now (parental settings)",
-            "2148916233" => "this Microsoft account has no Xbox profile yet; sign in once on xbox.com to create one",
+            "2148916233" => "this Microsoft account has no Xbox profile. Use the account you play Xbox with, or create a profile for this one on xbox.com",
             "2148916234" => "the Xbox terms of use have not been accepted; sign in once on xbox.com",
             "2148916235" => "Xbox Live is not available in this account's country",
             "2148916236" or "2148916237" => "this account needs adult verification on xbox.com",
